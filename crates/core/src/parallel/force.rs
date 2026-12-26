@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::sched::{self, Driver, Runtime, Slot, Task, Worker};
+use super::sync;
 use super::thunk::{self, Claim};
 use super::{Ctx, fiber};
 use crate::eval::{self, Error, ErrorKind, EvalResult, Evaluator, Pos};
@@ -218,6 +219,7 @@ pub fn bail_requested(ev: &Evaluator) -> bool {
 #[inline]
 pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
     let cell = w.thunk_state_cell();
+    sync::point();
     // Acquire pairs with the publish that released the value cell.
     let st = cell.get();
     if !st.is_blackhole() && !w.thunk_unforced(st) {
@@ -237,6 +239,7 @@ pub fn force_thunk(ev: &mut Evaluator, w: Word) -> EvalResult<Word> {
 #[inline]
 fn read_speculated(ev: &mut Evaluator, cell: &Cell, st: Word) {
     if ev.par.is_main {
+        sync::point();
         cell.set(Word::EMPTY);
         if st == Word::SPECULATED_FX {
             release(ev, cell);
@@ -546,6 +549,7 @@ pub fn take_cell(ev: &mut Evaluator, c: &Cell) -> CellState {
         return CellState::Ready(w);
     }
     let st = w.thunk_state_cell();
+    sync::point();
     let s = st.get();
     if s.is_blackhole() {
         return CellState::Busy;
@@ -569,6 +573,7 @@ fn cell_state(cell: &Cell) -> CellState {
     if !w.is_thunk() {
         return CellState::Ready(w);
     }
+    sync::point();
     let st = w.thunk_state_cell().get();
     if st.is_blackhole() {
         CellState::Busy

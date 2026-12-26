@@ -16,7 +16,7 @@ pub mod search;
 pub mod shell;
 
 #[cfg(test)]
-mod concurrent_eval;
+pub(crate) mod concurrent_eval;
 #[cfg(test)]
 pub mod testkit;
 pub mod value;

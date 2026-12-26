@@ -422,9 +422,14 @@ every time. The `^ --json` output is the same byte for byte on both sides.
 ## Unproven claims
 
 ThreadSanitizer needs a nightly compiler and hasn't been run, and there is no
-model checker. The invariants above are the argument, and the tests
-are the evidence: a claim-and-park stress test on a shared graph from eight
-workers, the deadlock resolution, the scheduler handshake, a set of
-expressions compared at one against N workers, the Nix language suite at
-eight workers, and the drvPath comparison against real `nix-instantiate` at
-eight workers. The aarch64 context switch is written but untested.
+proof. The invariants above are the argument, and the tests are the evidence:
+the scheduler, the claim protocol and small evaluations at three workers under
+[Shuttle](https://github.com/awslabs/shuttle), which picks at every shared
+operation the worker that goes next and replays a schedule that failed
+(`parallel/interleave.rs`; it treats every ordering as `SeqCst` and runs on
+one thread, so weak orderings and thread-locals are not covered), a
+claim-and-park stress test on a shared graph from eight workers, the
+deadlock resolution, the scheduler handshake, a set of expressions compared
+at one against N workers, the Nix language suite at eight workers, and the
+drvPath comparison against real `nix-instantiate` at eight workers. The
+aarch64 context switch is written but untested.

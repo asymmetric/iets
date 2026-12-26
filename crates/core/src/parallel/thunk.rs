@@ -3,17 +3,16 @@
 //! protocol".
 
 use std::collections::HashMap;
-use std::hint;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::fiber;
 use super::sched::{Runtime, Slot};
+use super::sync::{self, Mutex, hint};
 use crate::runtime::{Cell, Word};
 
-const SHARDS: usize = 64;
-const SPIN: u32 = 256;
+const SHARDS: usize = if cfg!(feature = "interleave") { 2 } else { 64 };
+const SPIN: u32 = if cfg!(feature = "interleave") { 1 } else { 256 };
 /// Set in a BLACKHOLE word when the waiter table may hold fibers for it.
 pub const WAITERS_BIT: u64 = 0x80;
 
@@ -29,7 +28,14 @@ pub fn claimer(w: Word) -> u32 {
 
 #[inline]
 fn atomic(cell: &Cell) -> &AtomicU64 {
+    sync::point();
     cell.atomic()
+}
+
+#[inline]
+fn get(cell: &Cell) -> Word {
+    sync::point();
+    cell.get()
 }
 
 pub enum Claim {
@@ -101,7 +107,7 @@ pub struct Cancelled;
 pub fn wait(slot: &mut Slot, cell: &Cell, cur: Word) -> Result<(), Cancelled> {
     let base = cur.bits() & !WAITERS_BIT;
     for _ in 0..SPIN {
-        if cell.get().bits() & !WAITERS_BIT != base {
+        if get(cell).bits() & !WAITERS_BIT != base {
             return Ok(());
         }
         hint::spin_loop();
@@ -111,7 +117,7 @@ pub fn wait(slot: &mut Slot, cell: &Cell, cur: Word) -> Result<(), Cancelled> {
     let shard = rt.waiters.shard(cell);
     {
         let mut g = shard.lock().unwrap();
-        let now = cell.get();
+        let now = get(cell);
         if now.bits() & !WAITERS_BIT != base {
             return Ok(());
         }

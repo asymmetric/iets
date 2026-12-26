@@ -354,6 +354,9 @@ Fibers migrate between threads and share every value, so these hold inside and a
   it, which `==` and the printers read.
 - A new user-visible effect — a warning, a file, a line on stderr — must say what a helper does when it reaches it before demand: cancel the task
   (`parallel::journal`) or hold it back (`parallel::defer`).
+- The scheduler and `parallel::thunk` take atomics, locks and threads from
+  `parallel::sync`, or Shuttle does not see them. After a change there run
+  `IETS_INTERLEAVE=50000 cargo test -p iets-core --features interleave --lib parallel::interleave`.
 - `Cell::get` is `Acquire` and `Cell::set` is `Release`. An object is fully
   written before the word that points at it is stored into a cell or pushed
   onto a deque.

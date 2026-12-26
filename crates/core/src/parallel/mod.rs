@@ -5,8 +5,11 @@ pub mod deque;
 pub mod fiber;
 pub mod force;
 pub use crate::syntax::interner;
+#[cfg(all(test, feature = "interleave"))]
+mod interleave;
 pub mod sched;
 pub mod shared;
+mod sync;
 pub mod thunk;
 
 use std::sync::{Arc, Mutex};

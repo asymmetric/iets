@@ -7,9 +7,10 @@
 //! switch as an ordinary call, so caller-saved registers are already dead.
 
 use std::fmt::{self, Display, Formatter};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{error, io, ptr};
 
+use super::sync::AtomicU8;
 use crate::sys::context;
 use crate::sys::fault::{self, Fault};
 use crate::sys::heap;

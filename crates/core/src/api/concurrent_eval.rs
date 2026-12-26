@@ -569,3 +569,28 @@ fn concurrent_eval_sums_arena_use_over_workers() {
         "arena total follows the worker count: {one} at 1, {four} at 4"
     );
 }
+
+/// A case at three workers, on Shuttle's schedules (`parallel::interleave`).
+/// The long loops only gave the helpers time to get ahead, which here the
+/// schedule does.
+#[cfg(feature = "interleave")]
+pub(crate) fn interleaved(name: &str) -> impl Fn() + Send + Sync + 'static {
+    let mut c = all_cases().into_iter().find(|c| c.name == name).unwrap();
+    c.expr = c.expr.replace(SLOW, "slow = n: n;");
+    interleaved_case(c)
+}
+
+#[cfg(feature = "interleave")]
+pub(crate) fn interleaved_expr(expr: &str, strict: bool) -> impl Fn() + Send + Sync + 'static {
+    interleaved_case(case("expr", strict, expr))
+}
+
+#[cfg(feature = "interleave")]
+fn interleaved_case(c: Case) -> impl Fn() + Send + Sync + 'static {
+    let run = move |workers| {
+        let (out, rc, err) = eval(args(&c, workers, None));
+        (out, rc, err)
+    };
+    let want = run(1);
+    move || assert_eq!(run(3), want)
+}

@@ -85,6 +85,14 @@ in
       cargoNextestExtraArgs = "-p iets-core --features stats2 --lib runtime::value::tests";
     }
   );
+  # the scheduler and small evaluations on Shuttle's schedules
+  interleave = craneLib.cargoNextest (
+    withDev
+    // {
+      pnameSuffix = "-interleave";
+      cargoNextestExtraArgs = "-p iets-core --features interleave --lib parallel::interleave";
+    }
+  );
   # every nixpkgs drv against nix-eval-jobs (tests/nixpkgs_eval.rs), with
   # optimized code to keep it short. Nix's side depends on nixpkgs alone, so
   # it is a derivation of its own that a change to iets does not rebuild.

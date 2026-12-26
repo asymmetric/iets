@@ -3,24 +3,31 @@
 //! payload and runs tasks.
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Mutex, OnceLock};
-use std::thread::{self, Builder, JoinHandle};
+use std::sync::OnceLock;
+// std's own: no scheduling point, as nothing waits on them
+use std::sync::atomic::{AtomicBool as AnyFailed, AtomicUsize as Stat, Ordering};
 use std::time::{Duration, Instant};
-use std::{hint, process, ptr};
+use std::{process, ptr};
 
 use super::deque::Deque;
 use super::fiber::{self, Fiber};
 use super::force;
 use super::interner;
+use super::sync::thread::{self, Builder, JoinHandle};
+use super::sync::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Mutex, fence, hint};
 use super::thunk::WaiterTable;
 use crate::runtime::{Arena, Word};
 use crate::session::{self, Session};
-use crate::sys;
 
-pub const READY_CAP: usize = 4096;
-pub const TASK_CAP: usize = 4096;
-const PREWARM: usize = 4;
+/// Set for `super::interleave`, where queues must fill up and an idle worker
+/// must reach its park within few steps.
+const INTERLEAVE: bool = cfg!(feature = "interleave");
+
+pub const READY_CAP: usize = if INTERLEAVE { 2 } else { 4096 };
+pub const TASK_CAP: usize = if INTERLEAVE { 8 } else { 4096 };
+/// Polls in one scan of an idle searcher.
+const POLLS: u32 = if INTERLEAVE { 1 } else { 64 };
+const PREWARM: usize = if INTERLEAVE { 1 } else { 4 };
 /// Pool fibers beyond this many are trimmed when the worker parks.
 const TRIM_ABOVE: usize = 16;
 const WARM_STACK: usize = 64 << 10;
@@ -30,12 +37,13 @@ const FAILED_SLOTS: usize = 256;
 /// True once any thunk failed. A run that fails nothing — nearly every
 /// run — never reads the table, and the force path never chases its slot
 /// to the runtime to reach it.
-static ANY_FAILED: AtomicBool = AtomicBool::new(false);
+static ANY_FAILED: AnyFailed = AnyFailed::new(false);
 
 /// Whether `Runtime::is_failed` can answer anything but false.
 #[inline]
 pub fn any_failed() -> bool {
-    ANY_FAILED.load(Ordering::Relaxed)
+    // it outlives a run, and a schedule must replay in a fresh process
+    INTERLEAVE || ANY_FAILED.load(Ordering::Relaxed)
 }
 
 /// Cells one range task may cover, from the packed `Task`.
@@ -63,7 +71,7 @@ impl Tuning {
         let s = Session::current();
         let s = s.settings();
         Tuning {
-            spin: s.spin,
+            spin: if INTERLEAVE { 2 } else { s.spin },
             handoff: s.handoff,
             spinner_cap: s.spinners.unwrap_or((n / 4).max(1)),
         }
@@ -75,9 +83,9 @@ impl Tuning {
 #[derive(Default)]
 pub struct WorkerStat {
     /// 1 while the worker is inside a fiber.
-    pub running: AtomicUsize,
-    pub busy_ns: AtomicUsize,
-    pub tasks: AtomicUsize,
+    pub running: Stat,
+    pub busy_ns: Stat,
+    pub tasks: Stat,
 }
 
 /// A unit of not-yet-started work. `obj` is a `Word` or anything else the
@@ -207,16 +215,16 @@ pub struct Runtime {
     /// so this table only stops the speculation: every cell of a fan-out
     /// would otherwise start the same failing computation again.
     failed: [AtomicU64; FAILED_SLOTS],
-    pub deadlocks: AtomicUsize,
-    pub stat_steals: AtomicUsize,
-    pub stat_parks: AtomicUsize,
-    pub stat_main_parks: AtomicUsize,
+    pub deadlocks: Stat,
+    pub stat_steals: Stat,
+    pub stat_parks: Stat,
+    pub stat_main_parks: Stat,
     /// Nanoseconds the main fiber spent parked.
-    pub stat_main_wait_ns: AtomicUsize,
+    pub stat_main_wait_ns: Stat,
     pub(super) timeline_start: Option<Instant>,
     pub(super) main_pos: AtomicU32,
-    pub(super) effect_bails: AtomicUsize,
-    pub stat_fiber_parks: AtomicUsize,
+    pub(super) effect_bails: Stat,
+    pub stat_fiber_parks: Stat,
 }
 
 // SAFETY: raw slot pointers are only dereferenced under the ownership
@@ -267,15 +275,15 @@ impl Runtime {
             tune: Tuning::read(n),
             waiters: WaiterTable::new(),
             failed: [const { AtomicU64::new(0) }; FAILED_SLOTS],
-            deadlocks: AtomicUsize::new(0),
-            stat_steals: AtomicUsize::new(0),
-            stat_parks: AtomicUsize::new(0),
-            stat_main_parks: AtomicUsize::new(0),
-            stat_main_wait_ns: AtomicUsize::new(0),
+            deadlocks: Stat::new(0),
+            stat_steals: Stat::new(0),
+            stat_parks: Stat::new(0),
+            stat_main_parks: Stat::new(0),
+            stat_main_wait_ns: Stat::new(0),
             timeline_start: (Session::current().settings().par_stats >= 2).then(Instant::now),
             main_pos: AtomicU32::new(0),
-            effect_bails: AtomicUsize::new(0),
-            stat_fiber_parks: AtomicUsize::new(0),
+            effect_bails: Stat::new(0),
+            stat_fiber_parks: Stat::new(0),
         }));
         let mut threads = rt.threads.lock().unwrap();
         for i in 1..n {
@@ -378,9 +386,10 @@ impl Runtime {
                 continue;
             }
             idle += 1;
+            sync::idle();
             if idle < scans && self.may_spin(w) {
                 // Poll the two summary words until something appears.
-                for _ in 0..64 {
+                for _ in 0..POLLS {
                     if self.has_work() {
                         break;
                     }
@@ -744,12 +753,12 @@ impl Runtime {
 
     fn wake_one(&self) {
         self.epoch.0.fetch_add(1, Ordering::Release);
-        sys::futex_wake(&self.epoch.0, 1);
+        sync::futex_wake(&self.epoch.0, 1);
     }
 
     pub fn wake_all(&self) {
         self.epoch.0.fetch_add(1, Ordering::Release);
-        sys::futex_wake(&self.epoch.0, i32::MAX as u32);
+        sync::futex_wake(&self.epoch.0, i32::MAX as u32);
     }
 
     fn park(&self, w: &mut Worker, done: &impl Fn() -> bool) {
@@ -764,7 +773,7 @@ impl Runtime {
                 // parked on another parked fiber. Break the cycle.
                 self.resolve_deadlock(w);
             } else {
-                sys::futex_wait(&self.epoch.0, e);
+                sync::futex_wait(&self.epoch.0, e);
             }
         }
         // in this order: see `all_idle`
@@ -803,7 +812,12 @@ impl Runtime {
             if !self.all_idle() {
                 return;
             }
-            errln!("iets: internal error: all workers idle with the main fiber parked");
+            const MSG: &str = "internal error: all workers idle with the main fiber parked";
+            // a panic makes Shuttle print the schedule that led here
+            if INTERLEAVE {
+                panic!("{MSG}");
+            }
+            errln!("iets: {MSG}");
             process::abort();
         }
     }

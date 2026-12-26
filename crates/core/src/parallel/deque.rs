@@ -5,7 +5,9 @@
 //! Orderings follow Lê et al., "Correct and Efficient Work-Stealing for
 //! Weak Memory Models" (PPoPP 2013).
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
+use std::sync::atomic::Ordering;
+
+use super::sync::{AtomicI64, AtomicU64, fence};
 
 #[repr(align(128))]
 struct Padded<T>(T);
