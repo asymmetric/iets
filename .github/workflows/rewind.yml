@@ -9,6 +9,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        binary: [plain, points]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -16,6 +20,10 @@ jobs:
           fetch-depth: 0
       - run: sudo chmod 666 /dev/kvm
       - uses: cachix/install-nix-action@v31
-      - run: rewind/run.sh . 64
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/iets-rewind/binaries
+          key: iets-${{ matrix.binary }}-${{ hashFiles('rewind/schedule-points.patch') }}
+      - run: rewind/run.sh . 64 ${{ matrix.binary }}
       - if: always()
-        run: tail -n 80 rewind-results/*.txt
+        run: tail -n 100 rewind-results/*.txt
