@@ -11,3 +11,4 @@ bench/results/*
 !bench/results/nixbuild-*.md
 !bench/results/nixbuild-env.txt
 *.profraw
+/rewind-results/

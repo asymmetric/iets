@@ -1,29 +1,38 @@
+# Replays a bug that depends on thread order. Run by hand when the
+# worker_repeat test fails; rewind/README.md has the steps.
 name: rewind
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/project-thread-0jrpgi]
+    inputs:
+      file:
+        description: expression that failed, such as tests/workers/deadlock.nix
+        required: true
+      schedules:
+        description: thread schedules to try
+        default: "256"
+      binary:
+        description: plain, or points to switch threads inside the scheduler too
+        type: choice
+        options: [plain, points]
 permissions:
   contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 0
       - run: sudo chmod 666 /dev/kvm
       - uses: cachix/install-nix-action@v31
-      - uses: actions/cache@v5
-        with:
-          path: ~/.cache/iets-rewind/binaries
-          key: iets-plain-51ce09e8
-      - run: SHARD=${{ matrix.shard }} SHARDS=4 rewind/run.sh . 64 plain
+      - env:
+          FILE: ${{ inputs.file }}
+          SCHEDULES: ${{ inputs.schedules }}
+          BINARY: ${{ inputs.binary }}
+        run: rewind/run.sh "$FILE" "$SCHEDULES" "$BINARY"
       - if: always()
-        run: grep -hcE "^schedule" rewind-results/*.txt | sort | uniq -c
+        uses: actions/upload-artifact@v7
+        with:
+          name: rewind-results
+          path: rewind-results

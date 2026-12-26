@@ -13,3 +13,8 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 [[profile.default.overrides]]
 filter = "test(/concurrent_eval_matches_sequential_eval/)"
 threads-required = 4
+
+# each run has 4 evaluator workers, which must be able to run at once
+[[profile.default.overrides]]
+filter = "binary(worker_repeat)"
+threads-required = 4

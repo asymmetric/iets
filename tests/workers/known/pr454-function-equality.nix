@@ -1,3 +1,4 @@
+# PR 454: a function keeps the identity of its slot after a helper forced it.
 let
   check = forceFirst: f:
     let

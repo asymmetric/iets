@@ -1,3 +1,4 @@
+# Workers that wait for each other, so the scheduler has to break the cycle.
 let
   n = 64;
   mod = a: a - (a / n) * n;

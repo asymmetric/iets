@@ -23,7 +23,7 @@ in
 {
   bin = sourceOf bin;
   # rstest expands the syntax and e2e test cases at compile time.
-  testCrates = sourceOf (crates ++ [ ../tests/lang ]);
+  testCrates = sourceOf (crates ++ [ ../tests/lang ../tests/workers ]);
   test = sourceOf (
     bin
     ++ [
