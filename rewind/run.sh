@@ -20,6 +20,27 @@ rewind=$work/rewind-x86_64-linux/bin/rewind
 "$rewind" doctor | tee "$out/doctor.txt" || true
 
 failed=0
+check() {
+  local t=$1 log=$out/$1-$v.txt start=$SECONDS differ code
+  "$rewind" check --root "$root" --cores 4 --mem 2560 --epoch 1790985600 \
+    --timeout 300 --schedules "$schedules" --all --no-narrow -- "$job/bin/job" "$t" \
+    > "$log" 2>&1 || true
+  if ! grep -q '^schedule *0:' "$log"; then
+    failed=1; echo "FAILED $t: rewind check did not run"; tail -n 5 "$log"; return
+  fi
+  differ=$(grep -cE '^schedule +[0-9]+: +(exited:[^0]|[^e])' "$log" || true)
+  codes=$(grep -E '^schedule' "$log" | awk '{print $3}' | sort | uniq -c | tr -s ' \n' ' ')
+  echo "RESULT $t $v differ=$differ of $((schedules + 1)) in $((SECONDS - start)) s:$codes"
+  [ "$differ" -gt 0 ] || return 0
+  # one failing run of each kind: what differed, and whether it replays
+  for code in $(grep -E '^schedule' "$log" | awk '$3 != "exited:0" {print $3}' | sort -u); do
+    run=$(grep -E '^schedule' "$log" | awk -v c="$code" '$3 == c {print $NF; exit}')
+    { echo "--- $code, run $run"; "$rewind" log "$run"; "$rewind" replay "$run"; } 2>&1 | head -n 40 | cut -c1-600 | tee -a "$log" || true
+  done
+}
+n=0
+shard=${SHARD:-0}
+shards=${SHARDS:-1}
 for v in "${variants[@]}"; do
   tree=$work/$v
   rm -rf "$tree"; mkdir "$tree"
@@ -33,25 +54,23 @@ for v in "${variants[@]}"; do
     nix copy --to "file://$binaries" "$iets"
   }
 
-  for t in function-equality deadlock hello; do
-    job=$(nix build --impure --no-link --print-out-paths --file "$here/job.nix" \
-      --argstr nixpkgs "$nixpkgs" --argstr iets "$iets" --argstr name "$t" --argstr expr "$here/$t.nix")
-    root=$work/root-$t-$v
+  for size in small large; do
+    job=$(nix build --impure --no-link --print-out-paths --file "$here/job.nix" "$size" \
+      --argstr nixpkgs "$nixpkgs" --argstr iets "$iets" --argstr tests "$tree/tests" --argstr expressions "$here/expressions")
+    root=$work/root-$size-$v
     [ ! -e "$root" ] || { chmod -R u+w "$root"; rm -rf "$root"; }
     mkdir -p "$root"/{nix/store,tmp,etc,dev,proc,sys}
     nix-store -qR "$job" | xargs cp -a -t "$root/nix/store"
-
-    log=$out/$t-$v.txt
-    echo "== $t, $v binary"
-    start=$SECONDS
-    "$rewind" check --root "$root" --cores 4 --mem 2048 --epoch 1790985600 \
-      --timeout 300 --schedules "$schedules" --all --no-narrow -- "$job/bin/job" \
-      > "$log" 2>&1 || true
-    echo "$((SECONDS - start)) s" | tee -a "$log"
-    grep -q '^schedule *0:' "$log" || { failed=1; echo "FAILED: rewind check did not run"; cat "$log"; continue; }
-    # the newest run is one of the schedules just tried
-    "$rewind" replay @ 2>&1 | tee -a "$log" || true
-    "$rewind" log @ 2>&1 | tail -n 15 >> "$log" || true
+    if [ "$size" = large ]; then
+      tests=$(grep -l '<nixpkgs>' "$here"/expressions/*.nix)
+    else
+      tests=$(grep -L '<nixpkgs>' "$here"/expressions/*.nix; cat "$here/lang-tests.txt")
+    fi
+    for t in $tests; do
+      n=$((n + 1))
+      [ $((n % shards)) -eq "$shard" ] || continue
+      check "$(basename "$t" .nix)"
+    done
   done
 done
 exit "$failed"

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        binary: [plain, points]
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ~/.cache/iets-rewind/binaries
-          key: iets-${{ matrix.binary }}-${{ hashFiles('rewind/schedule-points.patch') }}
-      - run: rewind/run.sh . 64 ${{ matrix.binary }}
+          key: iets-plain-51ce09e8
+      - run: SHARD=${{ matrix.shard }} SHARDS=4 rewind/run.sh . 64 plain
       - if: always()
-        run: tail -n 100 rewind-results/*.txt
+        run: grep -hcE "^schedule" rewind-results/*.txt | sort | uniq -c
