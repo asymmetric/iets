@@ -1,0 +1,176 @@
+diff --git a/crates/core/src/parallel/deque.rs b/crates/core/src/parallel/deque.rs
+index c40badd..c5b12dc 100644
+--- a/crates/core/src/parallel/deque.rs
++++ b/crates/core/src/parallel/deque.rs
+@@ -7,6 +7,8 @@
+ 
+ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
+ 
++use super::point;
++
+ #[repr(align(128))]
+ struct Padded<T>(T);
+ 
+@@ -44,6 +46,7 @@ impl Deque {
+         self.buf[s].store(a, Ordering::Relaxed);
+         self.buf[s + 1].store(b, Ordering::Relaxed);
+         fence(Ordering::Release);
++        point::point();
+         self.bottom.0.store(bot + 1, Ordering::Relaxed);
+         true
+     }
+@@ -53,6 +56,7 @@ impl Deque {
+         let bot = self.bottom.0.load(Ordering::Relaxed) - 1;
+         self.bottom.0.store(bot, Ordering::Relaxed);
+         fence(Ordering::SeqCst);
++        point::point();
+         let top = self.top.0.load(Ordering::Relaxed);
+         if top <= bot {
+             let s = self.slot(bot);
+@@ -85,6 +89,7 @@ impl Deque {
+             let s = self.slot(top);
+             let a = self.buf[s].load(Ordering::Relaxed);
+             let b = self.buf[s + 1].load(Ordering::Relaxed);
++            point::point();
+             if self
+                 .top
+                 .0
+diff --git a/crates/core/src/parallel/mod.rs b/crates/core/src/parallel/mod.rs
+index f7d1433..3dd5627 100644
+--- a/crates/core/src/parallel/mod.rs
++++ b/crates/core/src/parallel/mod.rs
+@@ -5,6 +5,7 @@ pub mod deque;
+ pub mod fiber;
+ pub mod force;
+ pub use crate::syntax::interner;
++mod point;
+ pub mod sched;
+ pub mod shared;
+ pub mod thunk;
+diff --git a/crates/core/src/parallel/point.rs b/crates/core/src/parallel/point.rs
+new file mode 100644
+index 0000000..632f6b6
+--- /dev/null
++++ b/crates/core/src/parallel/point.rs
+@@ -0,0 +1,15 @@
++//! Schedule points for `rewind check` (https://rewindvm.dev), which switches
++//! threads only at system calls. A zero-byte write to `/dev/rewind` lets it
++//! switch between two atomics. Test builds only: each point costs a VM exit.
++
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::OnceLock;
++
++pub fn point() {
++    static DEVICE: OnceLock<Option<File>> = OnceLock::new();
++    let device = DEVICE.get_or_init(|| OpenOptions::new().write(true).open("/dev/rewind").ok());
++    if let Some(mut f) = device.as_ref() {
++        let _ = f.write(&[]);
++    }
++}
+diff --git a/crates/core/src/parallel/sched.rs b/crates/core/src/parallel/sched.rs
+index c7e4b45..4df3ec8 100644
+--- a/crates/core/src/parallel/sched.rs
++++ b/crates/core/src/parallel/sched.rs
+@@ -13,6 +13,7 @@ use super::deque::Deque;
+ use super::fiber::{self, Fiber};
+ use super::force;
+ use super::interner;
++use super::point;
+ use super::thunk::WaiterTable;
+ use crate::runtime::{Arena, Word};
+ use crate::session::{self, Session};
+@@ -379,6 +380,7 @@ impl Runtime {
+             }
+             idle += 1;
+             if idle < scans && self.may_spin(w) {
++                point::point();
+                 // Poll the two summary words until something appears.
+                 for _ in 0..64 {
+                     if self.has_work() {
+@@ -540,6 +542,7 @@ impl Runtime {
+                 }
+                 // A waker may already have moved PARKING to WOKEN.
+                 fiber::PARKING | fiber::WOKEN => {
++                    point::point();
+                     if s.fiber.state.swap(fiber::SUSPENDED, Ordering::AcqRel) == fiber::WOKEN {
+                         self.push_ready(w, slot);
+                     }
+@@ -560,6 +563,7 @@ impl Runtime {
+         loop {
+             match st.load(Ordering::Acquire) {
+                 fiber::SUSPENDED => {
++                    point::point();
+                     if st
+                         .compare_exchange(
+                             fiber::SUSPENDED,
+@@ -574,6 +578,7 @@ impl Runtime {
+                     }
+                 }
+                 fiber::PARKING => {
++                    point::point();
+                     if st
+                         .compare_exchange(
+                             fiber::PARKING,
+@@ -746,6 +751,7 @@ impl Runtime {
+         self.trim_pool(w);
+         self.sleepers.0.fetch_add(1, Ordering::SeqCst);
+         let e = self.epoch.0.load(Ordering::Acquire);
++        point::point();
+         if !done() && !self.has_work() {
+             if self.all_idle() {
+                 // Everyone is asleep and main is not finished: every fiber is
+@@ -782,6 +788,7 @@ impl Runtime {
+                 continue;
+             }
+             slot.cancel.store(true, Ordering::Release);
++            point::point();
+             // SAFETY: `s` comes from `all`.
+             unsafe { self.wake(w, s) };
+             woken += 1;
+diff --git a/crates/core/src/parallel/thunk.rs b/crates/core/src/parallel/thunk.rs
+index a297530..c42f6bc 100644
+--- a/crates/core/src/parallel/thunk.rs
++++ b/crates/core/src/parallel/thunk.rs
+@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::Instant;
+ 
+ use super::fiber;
++use super::point;
+ use super::sched::{Runtime, Slot};
+ use crate::runtime::{Cell, Word};
+ 
+@@ -65,6 +66,7 @@ pub fn try_claim(cell: &Cell, me: u32, unforced: impl Fn(Word) -> bool) -> Claim
+         if !unforced(w) {
+             return Claim::Value(w);
+         }
++        point::point();
+         match atomic(cell).compare_exchange(
+             cur,
+             blackhole(me).bits(),
+@@ -80,7 +82,9 @@ pub fn try_claim(cell: &Cell, me: u32, unforced: impl Fn(Word) -> bool) -> Claim
+ /// Store the new state word (the forced state, or the payload again to
+ /// reset) and wake every parked waiter.
+ pub fn publish(slot: &mut Slot, cell: &Cell, v: Word) {
++    point::point();
+     let old = atomic(cell).swap(v.bits(), Ordering::AcqRel);
++    point::point();
+     if old & WAITERS_BIT != 0 {
+         let rt = slot.runtime();
+         let list = rt.waiters.take(cell);
+@@ -118,6 +122,7 @@ pub fn wait(slot: &mut Slot, cell: &Cell, cur: Word) -> Result<(), Cancelled> {
+         // PARKING before the entry is visible, so a waker that finds the
+         // entry always sees PARKING or a later state.
+         slot.fiber.state.store(fiber::PARKING, Ordering::Release);
++        point::point();
+         if atomic(cell)
+             .compare_exchange(
+                 now.bits(),
+@@ -141,6 +146,7 @@ pub fn wait(slot: &mut Slot, cell: &Cell, cur: Word) -> Result<(), Cancelled> {
+     }
+     rt.stat_fiber_parks.fetch_add(1, Ordering::Relaxed);
+     let t0 = slot.is_main.then(Instant::now);
++    point::point();
+     // SAFETY: we are on this slot's fiber stack.
+     unsafe { slot.park() };
+     if let Some(t0) = t0 {

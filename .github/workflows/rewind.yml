@@ -1,0 +1,21 @@
+name: rewind
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/project-thread-0jrpgi]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: sudo chmod 666 /dev/kvm
+      - uses: cachix/install-nix-action@v31
+      - run: rewind/run.sh . 64
+      - if: always()
+        run: tail -n 80 rewind-results/*.txt
