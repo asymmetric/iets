@@ -73,6 +73,8 @@ pub struct Files {
     /// Files of complete store objects, by their paths on the disk. Each is a regular file.
     pub(crate) known: HashMap<&'static [u8], Known>,
     pub(crate) added: Added,
+    /// The calls whose results `share.rs` gives again.
+    pub(crate) shares: Vec<crate::share::Share>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,16 +105,18 @@ impl Files {
             copied: HashMap::default(),
             known: HashMap::default(),
             added: Added::new(),
+            shares: Vec::new(),
         })
     }
 
     /// The results of all imports.
     pub(crate) fn cells(&mut self) -> impl Iterator<Item = &mut Word> {
-        self.imported.values_mut().map(|import| &mut import.cell)
+        self.imported.values_mut().map(|import| &mut import.cell).chain(crate::share::held_places(&mut self.shares))
     }
 
     /// The files whose cells are not old are not evaluated any more.
     pub(crate) fn renew_cells(&mut self, heap: &mut Heap, is_old: impl Fn(Word) -> bool) {
+        self.shares.retain(|share| is_old(share.f) && is_old(share.args) && is_old(share.result));
         let mut renewed: HashMap<Word, Word> = HashMap::default();
         for import in self.imported.values_mut().filter(|import| !is_old(import.cell)) {
             let cell = renewed.entry(import.cell).or_insert_with(|| heap.thunk(import.body, heap.root_frame));
@@ -218,6 +222,12 @@ impl Vm {
             Some(cell) => cell,
             None => self.import_new(path).map_or(ERR, |import| import.cell),
         }
+    }
+
+    /// The path of the file that an import of `path` has read, with its links resolved.
+    pub(crate) fn imported_path(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let _lock = self.files.lock();
+        self.files.imported.get(path).map(|import| self.files.file(import.file).path.to_vec())
     }
 
     fn imported(&self, path: &[u8]) -> Option<Word> {

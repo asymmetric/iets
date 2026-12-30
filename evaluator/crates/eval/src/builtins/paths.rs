@@ -178,7 +178,7 @@ fn import(vm: &mut Vm, a: Args) -> Answer {
     }
     match vm.import(&path) {
         ERR if vm.is_unresolved(&path) => Err(vm.fail_read_by_host("import", &[vm.arg(a, 0)])),
-        cell => result(cell),
+        cell => vm.share_import(&path, result(cell)?),
     }
 }
 

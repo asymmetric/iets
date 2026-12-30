@@ -153,7 +153,7 @@ pub(crate) struct Collector {
     measured: usize,
     handles: Handles,
     /// Not in a helper.
-    uses: Option<Uses>,
+    uses: Option<std::sync::Arc<Uses>>,
 }
 
 /// The first look at the heap since the start of some `run`s, whose `NATIVE` records follow each other. See `Births`.
@@ -182,6 +182,9 @@ enum Active<'a, 'h> {
 
 impl Collector {
     pub fn new(is_off: bool) -> Collector {
+        if !is_off {
+            uses::forget_shared();
+        }
         let floor = EndWords { objects: FIRST_OBJECT, thunks: FIRST_THUNK };
         Collector {
             looks: Vec::new(),
@@ -605,7 +608,7 @@ impl Vm {
         let Vm {
             shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, par, ranks, host, ..
         } = self;
-        let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
+        let uses = &**collector.uses.get_or_insert_with(|| uses::shared(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes);
         let slide = unsafe {

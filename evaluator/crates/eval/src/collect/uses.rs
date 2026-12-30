@@ -379,3 +379,29 @@ mod tests {
         }
     }
 }
+
+/// The one table of the process. A helper that compares closures for `share.rs` reads it, too.
+// SAFETY: its tables only grow, and a reader gets the number of an entry after the entry is written.
+unsafe impl Send for Uses {}
+unsafe impl Sync for Uses {}
+
+static SHARED: Mutex<Option<Arc<Uses>>> = Mutex::new(None);
+
+pub(super) fn shared(code: &Code) -> Arc<Uses> {
+    locked(&SHARED).get_or_insert_with(|| Arc::new(Uses::new(code))).clone()
+}
+
+/// For a new evaluator, whose code has other numbers.
+pub(super) fn forget_shared() {
+    *locked(&SHARED) = None;
+}
+
+impl crate::vm::Vm {
+    /// The slots that the code of a body can read of the frames around it: for each frame how far it is from the frame of the
+    /// closure, from the inside out.
+    pub(crate) fn slots_read_by(&mut self, b: BodyId) -> Vec<(u16, Vec<u32>)> {
+        let uses = shared(&self.code);
+        let groups = uses.groups(uses.of(&self.code, b));
+        groups.iter().map(|&group| (group.depth, uses.slots(group).to_vec())).collect()
+    }
+}

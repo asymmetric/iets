@@ -43,7 +43,8 @@ impl Vm {
             // See above.
             collector: _,
             drvs: _,
-            files: _,
+            // Its cells are roots. An entry of `shares` keeps nothing: it goes away with its function, argument or result.
+            files,
             machine: _,
             // Its words are from before the fence, or `Vm::next_sides` has them as roots.
             ops: _,
@@ -71,6 +72,17 @@ impl Vm {
             texts: _,
         } = self;
         host.move_words(renew);
+        // The roots have their new words already.
+        let least = crate::share::held_from(&files.shares);
+        files.shares.retain_mut(|share| {
+            if share.is_held(least) {
+                return true;
+            }
+            let [f, args, result] = share.places().map(|place| renew(*place));
+            let (Some(f), Some(args), Some(result)) = (f, args, result) else { return false };
+            (share.f, share.args, share.result) = (f, args, result);
+            true
+        });
         heap.by_word.move_words(renew);
         shapes.forget_lists();
         origins.move_lists(renew);
@@ -90,6 +102,7 @@ impl Vm {
         });
         let mut words = words.into_inner();
         let Vm { collector, drvs, files, ops, host, .. } = self;
+        words.extend(files.shares.iter_mut().flat_map(|share| share.places()).map(|word| *word));
         words.extend(files.cells().chain(collector.handles.words()).chain(host.words()).map(|word| *word));
         words.extend(drvs.all_words());
         words.extend(ops.words_before_fence());

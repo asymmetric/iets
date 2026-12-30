@@ -312,7 +312,8 @@ impl Vm {
             }
             return false;
         }
-        if self.is_helper() && self.par.team.must_stop() {
+        // A comparison of `share.rs` does not wait for the main thread, which waits for the comparison.
+        if self.is_helper() && (self.par.team.must_stop() || self.ops.sharing && par::owner_of(state) == 0) {
             self.stop();
             return false;
         }

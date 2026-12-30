@@ -23,6 +23,8 @@ builtins! {
     "aheadIsEqual" 2 Cell is_equal_ahead;
     "aheadIsLikeItself" 1 Cell is_like_itself_ahead;
     "aheadIsDeep" 1 Cell is_deep_ahead;
+    "aheadShared" 2 Cell |vm: &mut Vm, a| vm.share_call(vm.arg(a, 0), vm.arg(a, 1));
+    "aheadSameArgs" 2 Cell same_args_ahead;
 }
 
 const NAMED: &str = "hostBuiltin";
@@ -78,6 +80,12 @@ fn is_equal_ahead(vm: &mut Vm, a: Args) -> Answer {
 fn is_like_itself_ahead(vm: &mut Vm, a: Args) -> Answer {
     let is_equal = vm.objects_eq(vm.arg(a, 0), vm.arg(a, 0), Caller::Any)?;
     Ok(if is_equal { TRUE } else { FALSE })
+}
+
+/// For `Vm::settle`: the comparison of `share.rs`.
+fn same_args_ahead(vm: &mut Vm, a: Args) -> Answer {
+    let is_same = vm.same_deep(vm.arg(a, 0), vm.arg(a, 1))?;
+    Ok(if is_same { TRUE } else { FALSE })
 }
 
 /// For `Vm::settle`: `deepSeq`.

@@ -30,6 +30,7 @@ pub fn note(lines: &str) {
 
 /// At the end of an evaluation.
 pub fn note_work(vm: &Vm) {
+    nixeval::share::report();
     let team = &vm.par.team;
     let copies = native::copy::count();
     note(&format!(

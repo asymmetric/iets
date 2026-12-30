@@ -72,6 +72,7 @@ pub mod scan;
 pub mod set;
 pub mod settings;
 pub mod shape;
+pub mod share;
 pub mod show;
 pub mod skip;
 pub mod slow;

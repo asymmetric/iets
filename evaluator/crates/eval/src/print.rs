@@ -131,9 +131,9 @@ impl Vm {
         if self.heap.is_string(v) {
             write_string(self.text_of(v), out);
         } else if !self.print_scalar(v, out) {
-            let name = match self.heap.kind(v) {
+            let name = match self.heap.kind(self.unshared(v)) {
                 None => "<PRIMOP>",
-                Some(Kind::Pap) if is_builtin(self.innermost(v).0) => "<PRIMOP-APP>",
+                Some(Kind::Pap) if is_builtin(self.innermost(self.unshared(v)).0) => "<PRIMOP-APP>",
                 Some(_) => "<LAMBDA>",
             };
             out.extend_from_slice(name.as_bytes());

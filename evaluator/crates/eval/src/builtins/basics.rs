@@ -124,7 +124,7 @@ fn type_of(vm: &mut Vm, a: Args) -> Answer {
 }
 
 fn function_args(vm: &mut Vm, a: Args) -> Answer {
-    let function = vm.arg(a, 0);
+    let function = vm.unshared(vm.arg(a, 0));
     if !vm.heap.is_function(function) {
         return Err(vm.failed(Class::Type, "'functionArgs' requires a function"));
     }

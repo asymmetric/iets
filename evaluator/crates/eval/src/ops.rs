@@ -28,6 +28,8 @@ pub struct OpsState {
     evaluated: Vec<(Word, Recipe)>,
     /// `known_eq` also reads values that Nix perhaps does not have now.
     peeks: bool,
+    /// This helper compares the arguments of two calls for `share.rs`.
+    pub(crate) sharing: bool,
     /// The comparisons that run now, if they left out equal literals.
     pub(crate) running: Vec<Comparison>,
     /// The bytes of a file that `nar_hash` reads.

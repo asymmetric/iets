@@ -471,7 +471,8 @@ impl Vm {
         self.par.team.ask(Task { calls, ..Task::new(How::Value, list, 0..cells.len() as u32) }, area);
         let start = Instant::now();
         let started = self.par.started;
-        let patience = |since: Instant| LEAST_WAIT.max(since - started);
+        let cap = crate::share::wait_cap().unwrap_or(Duration::MAX);
+        let patience = |since: Instant| LEAST_WAIT.max(since - started).min(cap);
         let mut decided = is_decided.then_some(start);
         let (mut left, mut answered, mut changed) = (cells.len() as u32, start, start);
         let thrown = loop {
