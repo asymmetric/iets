@@ -37,6 +37,8 @@ pub struct Evaluation<'c> {
     written: usize,
     first: FirstPass,
     results: Results,
+    /// EXPERIMENT. They take the place of the command's inputs.
+    inputs: Option<Vec<Vec<u8>>>,
 }
 
 /// The inputs of the first pass and the results of its calls, in their order. The second pass takes them again, so their thunks
@@ -97,7 +99,22 @@ impl<'c> Evaluation<'c> {
             written: 0,
             first: FirstPass::default(),
             results: Results::default(),
+            inputs: None,
         })
+    }
+
+    /// EXPERIMENT. Evaluates other inputs in the same evaluator, from another folder.
+    pub fn rerun(&mut self, here: Vec<u8>, inputs: Vec<Vec<u8>>) -> Result<(), Vec<u8>> {
+        for handle in std::mem::take(&mut self.first.values) {
+            self.vm.drop_handle(handle);
+        }
+        (self.here, self.inputs, self.skip, self.written) = (here, Some(inputs), 0, 0);
+        (self.first, self.results) = (FirstPass::default(), Results::default());
+        self.run()
+    }
+
+    pub fn inputs_now(&self) -> Vec<Vec<u8>> {
+        self.inputs.clone().unwrap_or_else(|| self.command.inputs.clone())
     }
 
     /// How many results are printed.
@@ -147,7 +164,8 @@ impl<'c> Evaluation<'c> {
             let cell = self.first.again_or(&mut self.vm, |vm| Ok(vm.eval_named("«stdin»".as_bytes(), &text, here)))?;
             self.input(cell, args)?;
         }
-        for input in &command.inputs {
+        let inputs = self.inputs.clone();
+        for input in inputs.as_ref().unwrap_or(&command.inputs) {
             let cell = match self.first.next_known(&self.vm) {
                 Some(cell) => cell,
                 None => self.open(input).and_then(|cell| self.first.keep(&mut self.vm, cell))?,

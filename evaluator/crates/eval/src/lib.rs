@@ -70,6 +70,7 @@ mod room;
 pub mod run;
 pub mod scan;
 pub mod set;
+pub mod snapshot;
 pub mod settings;
 pub mod shape;
 pub mod show;

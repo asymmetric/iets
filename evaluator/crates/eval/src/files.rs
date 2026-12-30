@@ -369,6 +369,18 @@ impl Vm {
         native::host::forget_places();
     }
 
+    /// EXPERIMENT. As `forget_files`, but the results of imports stay if their file is in none of these folders.
+    pub fn forget_files_but(&mut self, user: &[Vec<u8>]) {
+        let stay: Vec<(Vec<u8>, Import)> = {
+            let _lock = self.files.lock();
+            let imported = self.files.imported.iter();
+            imported.filter(|(path, _)| !user.iter().any(|prefix| path.starts_with(prefix))).map(|(path, import)| (path.clone(), *import)).collect()
+        };
+        self.forget_files();
+        let _lock = self.files.lock();
+        self.files.imported.extend(stay);
+    }
+
     /// The path of the file whose value is `cell`, if `import` made it. `pc` is the address of its code.
     pub(crate) fn file_of(&self, cell: Word, pc: u32) -> Option<&'static [u8]> {
         let number = self.code.units.get(self.code.unit_of(pc)?).of.file;

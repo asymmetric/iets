@@ -19,6 +19,7 @@ use nixeval::builtins::messages::{self, log};
 use nixeval::check::CheckMode;
 use nixeval::error::Class;
 use nixeval::par;
+use nixeval::snapshot;
 use nixeval::sys;
 use nixeval::vm::{Options, Vm};
 use settings::{Settings, directory};
@@ -54,6 +55,18 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
     let cannot = |what: &str, error: std::io::Error| format!("error: cannot {what}: {error}\n").into_bytes();
     let stdin = evaluation::read_stdin(command).map_err(|error| cannot("read the standard input", error))?;
     counts::start();
+    let image = snapshot::path().filter(|_| !command.from_stdin && !command.from_args);
+    let key = snapshot::key(&std::env::args_os().map(OsString::into_vec).collect::<Vec<_>>(), &command.inputs);
+    if let Some(image) = &image {
+        let request = snapshot::Request {
+            here: sys::current_dir().unwrap_or(b"/".to_vec()),
+            writes_again: std::env::var_os("EXPLORE_IMAGE_AGAIN").is_some(),
+            inputs: command.inputs.clone(),
+        };
+        let why = snapshot::load(image, key, &request);
+        snapshot::log(&format!("not used: {why}"));
+        snapshot::record_accesses();
+    }
     let mut written = 0;
     loop {
         let start = Evaluation::new(command, options.clone(), stdin.clone(), written);
@@ -84,6 +97,9 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
         if command.stats {
             eprint!("{}", stats::text(&mut evaluation.vm));
         }
+        if let Some(image) = image.as_ref().filter(|_| result.is_ok()) {
+            go_on_from_image(&mut evaluation, image, key);
+        }
         let is_usage = class == Class::Usage;
         // The folder is for tests, and most of their files are small.
         evaluation.vm.keep_image_if(|new, _| new != 0);
@@ -96,6 +112,53 @@ fn execute(command: &Command, mut options: Options, program: &str) -> Result<(),
             }
             report
         });
+    }
+}
+
+/// EXPERIMENT. Writes the evaluator into a file. A later process that reads the file comes out of `save` with true, evaluates
+/// its own inputs here, and ends.
+fn go_on_from_image(evaluation: &mut Evaluation, image: &str, key: u64) {
+    let user = snapshot::user_prefixes();
+    let mut is_later = false;
+    // The file can only hold one thread that works.
+    // With `EXPLORE_IMAGE_THREADS`, a run with helpers ends them and writes the file. NOT SOUND: of 139 later runs from such a
+    // file, 21 ended with a false "infinite recursion". Without it, a run with helpers writes no file.
+    if par::has_helpers() && std::env::var_os("EXPLORE_IMAGE_THREADS").is_some() {
+        par::wait_idle(&mut evaluation.vm);
+        if !evaluation.vm.go_alone() {
+            return;
+        }
+    }
+    loop {
+        par::wait_idle(&mut evaluation.vm);
+        evaluation.vm.forget_files_but(&user);
+        evaluation.vm.settle_for_image();
+        if std::env::var_os("EXPLORE_IMAGE_RERUN").is_some() && !is_later {
+            is_later = true;
+            let result = evaluation.rerun(sys::current_dir().unwrap_or_default(), evaluation.inputs_now());
+            let _ = std::io::stdout().flush();
+            eprintln!("rerun {}", result.is_ok());
+            continue;
+        }
+        if !snapshot::save(image, key) {
+            if is_later {
+                std::process::exit(0);
+            }
+            return;
+        }
+        is_later = true;
+        let request = snapshot::request();
+        let start = std::time::Instant::now();
+        let result = evaluation.rerun(request.here, request.inputs);
+        let _ = std::io::stdout().flush();
+        snapshot::log(&format!("evaluated in {:.1} ms", start.elapsed().as_secs_f64() * 1e3));
+        if let Err(report) = &result {
+            log(report.strip_suffix(b"\n").unwrap_or(report));
+            std::process::exit(1);
+        }
+        if !request.writes_again {
+            std::process::exit(0);
+        }
     }
 }
 

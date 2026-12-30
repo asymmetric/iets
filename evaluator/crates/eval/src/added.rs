@@ -251,6 +251,7 @@ impl Vm {
 
     /// Where a file is, if the evaluation may read it. `follow` says whether the last part can be a link to follow.
     pub fn access<'p>(&mut self, path: &'p [u8], follow: bool) -> Result<Located<'p>, Failed> {
+        crate::snapshot::note_access(path);
         if let Some(file) = internal::find(path) {
             return Ok(Located::Text(file.text));
         }

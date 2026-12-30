@@ -80,6 +80,13 @@ impl Copy {
 }
 
 impl Vm {
+    /// EXPERIMENT. Collects now, and gives the unused memory back, before `snapshot::save`.
+    pub fn settle_for_image(&mut self) {
+        self.collect_soon();
+        self.safe_point_now(Caller::Program, [], &mut []);
+        self.alone(|vm| vm.heap.give_rest_back());
+    }
+
     /// The loop has its next result, and it holds only the sets and lists in `open`. This is a safe point.
     #[inline(always)]
     pub fn between_results(&mut self, caller: Caller, results: &mut Results, open: &mut Vec<Word>) {

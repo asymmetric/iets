@@ -1168,12 +1168,14 @@ pub(crate) fn own_path(path: &[u8]) -> Option<Cow<'_, [u8]>> {
 
 /// The kind of a file. It does not follow a link.
 pub fn lstat(path: &[u8]) -> Result<FileKind> {
+    crate::snapshot::note_access(path);
     let Some(path) = own_path(path) else { return host::kind(path).map(kind_of_host) };
     std::fs::symlink_metadata(path_of(&path)).map(|meta| kind_of(&meta))
 }
 
 /// The kind of a file, or of what a link leads to.
 pub fn stat(path: &[u8]) -> Result<FileKind> {
+    crate::snapshot::note_access(path);
     // `Vm::access` has followed the links.
     if host::is_there() {
         return lstat(path);
@@ -1189,6 +1191,7 @@ pub fn change_time(path: &[u8]) -> Result<i64> {
 
 /// Reads a small file as `native::files::read_with_facts` does. A link is an error.
 pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Facts)> {
+    crate::snapshot::note_access(path);
     if let Some(path) = own_path(path) {
         return native::files::read_with_facts(&path, to, false);
     }
@@ -1198,6 +1201,7 @@ pub(crate) fn read_with_facts(path: &[u8], to: &mut [u8]) -> Result<(usize, Fact
 }
 
 pub fn read_file(path: &[u8]) -> Result<Vec<u8>> {
+    crate::snapshot::note_access(path);
     let Some(path) = own_path(path) else { return read_all_by_host(path) };
     std::fs::read(path_of(&path))
 }
@@ -1207,6 +1211,7 @@ const EISDIR: i32 = 21;
 
 /// The size of a regular file, or 0 if only the host knows it. `None` if it is no file and no folder.
 pub fn size_to_read(path: &[u8]) -> Result<Option<usize>> {
+    crate::snapshot::note_access(path);
     let own = own_path(path);
     let about = match std::fs::metadata(path_of(own.as_deref().unwrap_or(path))) {
         // The host can have files that are not on the disk. All of them have a small size, or the host has them in the memory.
@@ -1230,6 +1235,7 @@ fn read_all_by_host(path: &[u8]) -> Result<Vec<u8>> {
 /// Gives the size of a file and a part of it, again and again. A file without bytes has one part. It has the rules of
 /// `read_source`.
 pub(crate) fn read_parts(path: &[u8], reader: &mut Option<FileReader>, to: &mut dyn FnMut(usize, &[u8])) -> Result<()> {
+    crate::snapshot::note_access(path);
     let Some(path) = own_path(path) else {
         check_size_for_host(path)?;
         return host::read_parts(path, usize::MAX, to).map(drop);
@@ -1239,6 +1245,7 @@ pub(crate) fn read_parts(path: &[u8], reader: &mut Option<FileReader>, to: &mut 
 
 /// The digest of the bytes of a file, and their number. If a helper has to end, the digest is wrong: see `ahead.rs`.
 pub(crate) fn hash_file(path: &[u8], algo: Algo) -> Result<(Digest, u64)> {
+    crate::snapshot::note_access(path);
     let (mut hasher, mut bytes) = (Hasher::new(algo), 0);
     read_parts(path, &mut None, &mut |size, part| {
         bytes = size as u64;
@@ -1252,6 +1259,7 @@ pub(crate) fn hash_file(path: &[u8], algo: Algo) -> Result<(Digest, u64)> {
 /// A file as Nix reads its sources: the size in its status counts. This is 0 for a file in `/proc`. A file that is not regular
 /// gives the error of a folder.
 pub fn read_source(path: &[u8]) -> Result<Vec<u8>> {
+    crate::snapshot::note_access(path);
     let Some(path) = own_path(path) else { return read_all_by_host(path) };
     // The open of a pipe must not wait for a writer.
     let file = std::fs::File::options().read(true).custom_flags(O_NONBLOCK).open(path_of(&path))?;
@@ -1272,12 +1280,14 @@ pub fn reason(error: &Error) -> String {
 }
 
 pub fn read_link(path: &[u8]) -> Result<Vec<u8>> {
+    crate::snapshot::note_access(path);
     let Some(path) = own_path(path) else { return host::read_all(path) };
     std::fs::read_link(path_of(&path)).map(|target| target.into_os_string().into_vec())
 }
 
 /// The path without any link in it. It fails if there is no such file.
 pub fn real_path(path: &[u8]) -> Result<Vec<u8>> {
+    crate::snapshot::note_access(path);
     std::fs::canonicalize(path_of(path)).map(|path| path.into_os_string().into_vec())
 }
 
@@ -1288,6 +1298,7 @@ pub fn is_readable(path: &[u8], kind: FileKind) -> bool {
 
 /// The names in a folder with their kinds, in no order.
 pub fn read_dir(path: &[u8]) -> Result<Vec<(Vec<u8>, FileKind)>> {
+    crate::snapshot::note_listing(path);
     let Some(path) = own_path(path) else {
         return Ok(host::list(path)?.into_iter().map(|(name, kind)| (name, kind_of_host(kind))).collect());
     };

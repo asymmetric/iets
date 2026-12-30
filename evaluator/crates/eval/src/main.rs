@@ -12,6 +12,7 @@ use nixeval::sys::room_for;
 const STACK: usize = 1 << 30;
 
 fn main() -> ExitCode {
+    nixeval::snapshot::fix_layout();
     native::fault::catch(1);
     let arguments = std::env::args_os().map(OsString::into_vec).collect();
     let status = native::stack::with_stack(room_for(STACK), move || cli::run(arguments));
