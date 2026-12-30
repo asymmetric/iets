@@ -58,7 +58,7 @@ impl Vm {
     pub(crate) fn let_helpers_use_for_asked(&mut self) {
         let taken = Part::Objects.taken() + Part::Thunks.taken();
         let goal = self.collector.goal.bytes;
-        let most = (goal + goal / 16).max(taken + FIRST_GOAL / 4);
+        let most = (goal + goal / 16).max(taken + first_goal() / 4);
         self.par.team.set_room(if self.collector.is_off { usize::MAX } else { most });
     }
 

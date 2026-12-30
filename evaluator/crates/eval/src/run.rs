@@ -8,6 +8,7 @@
 //! For a short time, two copies can exist: a strict last argument runs with the `fp` of its caller, and the control record
 //! below it still has the old address. This is safe, because a slot is filled once, and the old copy stays below `sp`.
 
+use crate::collect::explore::trial;
 use std::hint::cold_path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -381,11 +382,20 @@ impl Vm {
     pub(crate) unsafe fn build<const MANY: bool>(&mut self, descriptor: u32, frame: *mut u32) -> (Word, *mut u32) {
         unsafe {
             if desc::is_thunk(descriptor) {
+                if trial::is_early()
+                    && let Some(cell) = trial::early(&self.shapes, &self.code, descriptor >> 2, word_of(frame))
+                {
+                    return (cell, frame);
+                }
                 let frame = self.in_heap::<MANY>(frame);
                 if MANY {
                     self.heap.thunk_room(2);
                 }
-                return (self.heap.new_thunk(descriptor, word_of(frame)), frame);
+                let thunk = self.heap.new_thunk(descriptor, word_of(frame));
+                if trial::redoes() {
+                    trial::made(thunk, descriptor, word_of(frame));
+                }
+                return (thunk, frame);
             }
             // Two branches are cheaper than the jump table that LLVM makes from four of them.
             let descriptor = opaque(descriptor);
@@ -406,7 +416,12 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) unsafe fn in_heap<const MANY: bool>(&mut self, frame: *mut u32) -> *mut u32 {
-        if frame.addr() < CODE_START { unsafe { self.promote::<MANY>(frame) } } else { frame }
+        if frame.addr() < CODE_START {
+            if trial::windows() {
+                let count = unsafe { *frame } >> 8;
+                trial::MOVED.fetch_add((SLOTS + count as usize).div_ceil(2) * 8, std::sync::atomic::Ordering::Relaxed);
+            }
+            unsafe { self.promote::<MANY>(frame) } } else { frame }
     }
 
     /// Runs until the record that it pushes gets a value. `count` words lie above `machine.sp`. `MANY` is for one of
@@ -512,6 +527,7 @@ impl Vm {
                         let (new, new_sp) = self.new_frame::<MANY>(body.header, body.in_heap != 0, sp);
                         write_pair(new, body.header, frame);
                         $copy($arguments, new.add(SLOTS), count as usize);
+                        trial::clear(new, body.header, count as usize);
                         sp = new_sp;
                         fp = new;
                         pc = code::at(body.pc);
@@ -641,6 +657,7 @@ impl Vm {
                             for i in 0..arity as usize {
                                 *new.add(SLOTS + i) = *args.add(i);
                             }
+                            trial::clear(new, body.header, arity as usize);
                             sp = new_sp;
                             fp = new;
                             pc = code::at(body.pc);
@@ -1040,6 +1057,7 @@ impl Vm {
                                     let header = header(Kind::Frame, a & code::MAX_FRAME);
                                     let (new, new_sp) = self.new_frame::<MANY>(header, a > code::MAX_FRAME, sp);
                                     write_pair(new, header, word_of(fp));
+                                    trial::clear(new, header, 0);
                                     sp = new_sp;
                                     fp = new;
                                     pc = pc.add(1);
@@ -1238,6 +1256,7 @@ impl Vm {
                                         }
                                     }
                                     write_pair(new, body.header, frame);
+                                    trial::clear(new, body.header, a as usize);
                                     push_return!(then, old_sp);
                                     sp = new_sp;
                                     fp = new;

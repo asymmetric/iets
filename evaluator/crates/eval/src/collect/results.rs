@@ -84,6 +84,20 @@ impl Vm {
     #[inline(always)]
     pub fn between_results(&mut self, caller: Caller, results: &mut Results, open: &mut Vec<Word>) {
         results.count += 1;
+        if explore::zygote().is_some() && matches!(caller, Caller::Program) && explore::is_zygote_point() {
+            let before = bytes_before(self.heap.end_words());
+            self.collect_soon();
+            self.safe_point_now(caller, [], &mut [open]);
+            self.alone(|vm| vm.heap.give_rest_back());
+            explore::wait_as_zygote(before, bytes_before(self.heap.end_words()));
+            return;
+        }
+        if explore::trial::windows() && explore::freezes() && matches!(caller, Caller::Program) {
+            explore::after_result(self.heap.end_words());
+            explore::FORCE.store(true, Ordering::Relaxed);
+            self.safe_point_now(caller, [], &mut [open]);
+            return;
+        }
         if self.heap.is_past_outer_limit() && caller.is_known() {
             self.between_results_now(caller, results, open);
         }

@@ -471,10 +471,12 @@ impl Vm {
         }
         unsafe {
             // Sets that make an overlay have no plan.
-            match self.shapes.known_plan(self.shape_word(a), self.shape_word(b)) {
+            let result = match self.shapes.known_plan(self.shape_word(a), self.shape_word(b)) {
                 Some(plan) => self.update_by_plan(plan, a, b),
                 None => self.update_first(a, b),
-            }
+            };
+            self.probe(a, b, result);
+            result
         }
     }
 
@@ -495,7 +497,20 @@ impl Vm {
             cell.write(value);
             frame = moved;
         }
-        (unsafe { self.update_with(set, lit, cells.as_ptr().cast(), word & 0xFF == op::UPDL) }, frame)
+        let result = unsafe { self.update_with(set, lit, cells.as_ptr().cast(), word & 0xFF == op::UPDL) };
+        if word & 0xFF == op::UPDL {
+            self.probe(set, EMPTY_SET, result);
+        }
+        (result, frame)
+    }
+
+    /// EXPERIMENT. At the next safe point, somebody looks whether the left side is still in use.
+    fn probe(&mut self, left: Word, right: Word, result: Word) {
+        use crate::collect::explore::trial;
+        if trial::owns() && trial::updated(&self.shapes, left, right, result) {
+            self.heap.look_after(0, false);
+            self.look_soon();
+        }
     }
 
     /// `//` of a set and a literal with these cells. The literal is the right side if `is_right` holds.

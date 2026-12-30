@@ -65,6 +65,12 @@ pub(super) struct Ground<'v> {
     /// By the numbers of the shapes: whether something has it. Only if this collection frees shapes and pairs of origins.
     used_shapes: Option<Vec<AtomicU8>>,
     seen: AtomicUsize,
+    /// EXPERIMENT: see `explore.rs`.
+    pub select: bool,
+    pub void: HashSet<Word>,
+    pub selections: AtomicUsize,
+    /// Done thunks that count as if they had to run again.
+    pub redo: std::collections::HashMap<Word, (u32, Word)>,
 }
 
 // SAFETY: the evaluator does not run, so nobody changes a table. `Uses`, the areas and `cuts` are for several threads.
@@ -170,6 +176,10 @@ impl<'v> Ground<'v> {
             failures: unseen(failures),
             used_shapes: frees_shapes.then(|| unseen(shapes.len())),
             seen: AtomicUsize::new(0),
+            select: false,
+            void: HashSet::new(),
+            selections: AtomicUsize::new(0),
+            redo: Default::default(),
         }
     }
 
@@ -406,6 +416,20 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
         if !ground.objects.contains(frame) {
             return;
         }
+        if super::explore::trial::whole() {
+            let mut frame = frame;
+            while ground.objects.contains(frame) && !ground.objects.has(frame) {
+                unsafe {
+                    self.frame(frame);
+                    let count = (*at(frame) >> 8) as usize;
+                    for i in 0..count {
+                        self.cell(at(frame).add(SLOTS + i));
+                    }
+                    frame = *at(frame).add(1);
+                }
+            }
+            return;
+        }
         let groups = ground.uses.of(ground.code, b);
         if !groups.is_empty() && !self.is_last((groups.start as u64) << 32, frame) {
             self.work.closures.push((groups, frame));
@@ -415,7 +439,9 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
     /// Reads the old part, and goes on until nothing is left, with the help of the crew.
     pub unsafe fn finish(&mut self, old: &[Piece], crew: Crew) {
         if !MANY {
+            let start = std::time::Instant::now();
             old.iter().for_each(|piece| unsafe { self.old_piece(piece) });
+            super::explore::OLD_TIME.fetch_add(start.elapsed().as_nanos() as usize, Ordering::Relaxed);
             while unsafe { self.step() } {}
             return self.add_weight();
         }
@@ -499,13 +525,38 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
             (place, w, if is_thunk(w) { unsafe { read_shared::<MANY>(at(w)) } } else { (state::DONE, w) })
         });
         for &(place, w, (state, second)) in &near[..count] {
-            if state == state::DONE {
+            if self.ground.select && is_thunk(w) && !self.ground.thunks.contains(w) {
+                // This place was in the list twice, and it got a cell of the old part.
+                continue;
+            }
+            if state == state::DONE && !(is_thunk(w) && self.ground.redo.contains_key(&w)) {
                 unsafe { if MANY { par::publish(place.0, second) } else { *place.0 = second } };
                 self.word(second);
+            } else if self.ground.select && !self.ground.thunks.has(w) && self.selection(place, state, second) {
             } else if self.ground.thunks.mark::<MANY>(w) {
                 unsafe { self.thunk(w, state, second) };
             }
         }
+    }
+
+    /// EXPERIMENT. If a thunk only selects from sets that are there, its place gets the cell in the set.
+    fn selection(&mut self, place: Place, state: u32, second: Word) -> bool {
+        let ground = self.ground;
+        if state & 3 != state::CODE {
+            return false;
+        }
+        let Some(cell) = (unsafe { super::explore::selected(ground.shapes, ground.code, state >> 2, second, 4) }) else {
+            return false;
+        };
+        ground.selections.fetch_add(1, Ordering::Relaxed);
+        let value = if is_thunk(cell) && unsafe { read_shared::<MANY>(at(cell)) }.0 == state::DONE {
+            unsafe { read_shared::<MANY>(at(cell)) }.1
+        } else {
+            cell
+        };
+        unsafe { if MANY { par::publish(place.0, value) } else { *place.0 = value } };
+        self.word(value);
+        true
     }
 
     #[inline(always)]
@@ -542,6 +593,14 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
     unsafe fn thunk(&mut self, w: Word, state: u32, second: Word) {
         let ground = self.ground;
         self.weight += VALUE;
+        if let Some(&(state, frame)) = ground.redo.get(&w) {
+            ground.thunks.cover::<MANY>(w, 1);
+            return self.closure(state >> 2, frame);
+        }
+        if !ground.void.is_empty() && ground.void.contains(&w) {
+            let units = if state & 3 == state::APPLY { units_of_application(par::argument_count(state) as usize) } else { 1 };
+            return ground.thunks.cover::<MANY>(w, units);
+        }
         if state & 3 == state::DONE {
             ground.thunks.cover::<MANY>(w, 1);
             self.word(second);
