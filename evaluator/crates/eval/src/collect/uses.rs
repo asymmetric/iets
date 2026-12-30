@@ -6,13 +6,70 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::code::{Arg, Code, MAX_FRAME, OPERATIONS, Operand, desc, length_of, op};
 use crate::r#gen::slot_of_name;
-use crate::maps::HashMap;
+use crate::maps::{HashMap, HashSet};
+use crate::parse::{NodeKind, Tree, parse_all_at};
 use crate::par;
 use crate::sys::Lasting;
 use crate::word::*;
 
+/// EXPERIMENT. What code that is not made yet keeps: its whole scope, or nothing.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum LateMode {
+    Scope,
+    Nothing,
+    /// What the text can read.
+    Exact,
+}
+
+/// What `LateMode::Exact` needs of the evaluator.
+pub(super) struct Texts {
+    pub files: *const crate::files::Files,
+    pub syms: *mut crate::sym::Syms,
+    pub globals: HashSet<Sym>,
+    tree: Option<Box<Tree>>,
+    pub parsed: usize,
+    pub bytes: usize,
+    pub time: std::time::Duration,
+}
+
+// SAFETY: only used with the lock, while the evaluator does not run.
+unsafe impl Send for Texts {}
+
+impl Texts {
+    pub const NONE: Texts = Texts {
+        files: std::ptr::null(),
+        syms: std::ptr::null_mut(),
+        globals: HashSet::with_hasher(std::hash::BuildHasherDefault::new()),
+        tree: None,
+        parsed: 0,
+        bytes: 0,
+        time: std::time::Duration::ZERO,
+    };
+
+    /// The names of the variables in a text, or `None` if nobody knows.
+    fn names(&mut self, file: FileId, start: u32, end: Option<u32>) -> Option<HashSet<Sym>> {
+        let begin = std::time::Instant::now();
+        let (files, syms) = unsafe { (&*self.files, &mut *self.syms) };
+        let file = files.file(file);
+        if end.is_some_and(|end| end == file.left_of) || file.left_of != NONE {
+            return None;
+        }
+        let tree = self.tree.get_or_insert_with(|| Box::new(Tree::new()));
+        parse_all_at(file.text, (start, end), syms, file.dir, tree).ok()?;
+        let names = tree.nodes.iter().filter(|node| node.kind == NodeKind::Var).map(|node| node.a).collect();
+        self.parsed += 1;
+        self.bytes += end.map_or(0, |end| (end - start) as usize);
+        self.time += begin.elapsed();
+        Some(names)
+    }
+}
+
+pub(super) static TEXTS: Mutex<Texts> = Mutex::new(Texts::NONE);
+
+
 /// Which slots the code of each body reads. Several threads can look at the same time.
 pub(super) struct Uses {
+    pub late: LateMode,
     /// By body: a part of `groups`, the end in the high half. 0 if nobody looked yet.
     ranges: Lasting<[u32; 2]>,
     groups: Lasting<Group>,
@@ -23,6 +80,8 @@ pub(super) struct Uses {
     literals: Mutex<HashMap<LitId, (u32, u32)>>,
     /// By scope: the slots of its names. Here `Group::depth` is the level.
     scopes: Mutex<HashMap<u32, Arc<Vec<Group>>>>,
+    /// By file, start and end of a text. See `slots_of_text`.
+    exact: Mutex<HashMap<(FileId, u32, u32), Arc<Option<Vec<(u32, u32)>>>>>,
     /// By address.
     open: Mutex<HashMap<u32, Arc<Open>>>,
 }
@@ -84,12 +143,18 @@ impl Uses {
     pub fn new(code: &Code) -> Uses {
         const WHAT: &str = "table of what the code reads";
         Uses {
+            late: match std::env::var("EXPLORE_LATE").as_deref() {
+                Ok("nothing") => LateMode::Nothing,
+                Ok("exact") => LateMode::Exact,
+                _ => LateMode::Scope,
+            },
             ranges: Lasting::new(0, code.bodies.cursor.room as usize, WHAT),
             groups: Lasting::new(1, 1 << 27, WHAT),
             slots: Lasting::new(2, 1 << 28, WHAT),
             known: Mutex::default(),
             literals: Mutex::default(),
             scopes: Mutex::default(),
+            exact: Mutex::default(),
             open: Mutex::default(),
         }
     }
@@ -156,13 +221,16 @@ impl Uses {
                 }
             }
             Arg::Late => {
+                if self.late == LateMode::Nothing {
+                    return;
+                }
                 let late = code.lates.get(a);
-                self.scope(code, late.scope, late.level, open, found);
+                self.text(code, (late.file, late.start, Some(late.end)), late.scope, late.level, open, found);
             }
             // The message evaluates the text of the condition again.
             Arg::Assert => {
                 let assert = code.asserts.get(a);
-                self.scope(code, assert.scope, assert.level, open, found);
+                self.text(code, (assert.file, assert.at, None), assert.scope, assert.level, open, found);
             }
             _ => {}
         }
@@ -199,6 +267,66 @@ impl Uses {
         } else {
             found.slots.extend(self.slots(group).iter().map(|&slot| (depth - open, slot)));
         }
+    }
+
+    /// What code can read that comes from a text. All that a text reads, the texts around it read, too.
+    fn text(
+        &self,
+        code: &Code,
+        (file, start, end): (FileId, u32, Option<u32>),
+        scope: u32,
+        level: u32,
+        open: u32,
+        found: &mut Found,
+    ) {
+        if self.late != LateMode::Exact {
+            return self.scope(code, scope, level, open, found);
+        }
+        let key = (file, start, end.unwrap_or(NONE));
+        let known = locked(&self.exact).get(&key).cloned();
+        let slots = known.unwrap_or_else(|| {
+            let slots = Arc::new(self.slots_of_text(code, (file, start, end), scope));
+            locked(&self.exact).insert(key, slots.clone());
+            slots
+        });
+        match &*slots {
+            None => self.scope(code, scope, level, open, found),
+            Some(slots) => slots.iter().for_each(|&(of, slot)| found.add(slot, level - of, open)),
+        }
+    }
+
+    /// The levels and the slots. `None` stands for the whole scope.
+    fn slots_of_text(
+        &self,
+        code: &Code,
+        (file, start, end): (FileId, u32, Option<u32>),
+        mut scope: u32,
+    ) -> Option<Vec<(u32, u32)>> {
+        let mut texts = locked(&TEXTS);
+        let mut names = texts.names(file, start, end)?;
+        let syms = unsafe { &*texts.syms };
+        let (mut slots, mut withs) = (Vec::new(), Vec::new());
+        while scope != 0 {
+            let at = code.scopes.get(scope);
+            if at.first == NONE {
+                withs.push((at.level, at.end));
+            } else {
+                for i in at.first..at.end {
+                    let (name, entry) = code.scope_names.get(i);
+                    // The names of the operators, such as `__sub`.
+                    if names.remove(&name) || syms.text(name).starts_with(b"__") {
+                        slots.extend(slot_of_name(entry));
+                    }
+                }
+            }
+            scope = at.parent;
+        }
+        if names.iter().any(|name| !texts.globals.contains(name)) {
+            slots.extend(withs);
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        Some(slots)
     }
 
     /// Code that is not made yet can read each name of its scope. `level` is the level of this code.

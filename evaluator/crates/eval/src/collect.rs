@@ -47,6 +47,7 @@ mod area;
 #[cfg(debug_assertions)]
 mod check;
 mod cut;
+mod explore;
 mod goal;
 mod held;
 mod mark;
@@ -73,7 +74,7 @@ use crate::sys::{self, OPERANDS_END};
 use crate::vm::Vm;
 use crate::word::*;
 
-pub(crate) use goal::FIRST_GOAL;
+pub(crate) use goal::first_goal;
 pub use held::{Caller, Handle, Held, Seen};
 pub use results::Results;
 
@@ -436,7 +437,25 @@ impl Vm {
         }
     }
 
-    unsafe fn look(&mut self, active: Active) {
+    unsafe fn look(&mut self, mut active: Active) {
+        if explore::IS_COPY.load(Ordering::Relaxed) {
+            return self.heap.look_after(MIB * 1024, false);
+        }
+        if explore::measures() {
+            let bytes = bytes_before(self.heap.end_words());
+            if std::env::var_os("EXPLORE_FENCE").is_some() {
+                self.collector.borders.push(self.heap.new_border());
+                let fence = self.fence().1;
+                eprintln!("heap {} fence {}", bytes / MIB, bytes_before(fence) / MIB);
+                return self.heap.look_after(8 * MIB, true);
+            }
+            if explore::is_time(bytes) && explore::in_copy() {
+                if unsafe { self.explore(0, self.collector.floor, &mut active) } {
+                    std::process::exit(0);
+                }
+            }
+            return self.heap.look_after(4 * MIB, true);
+        }
         let all = bytes_before(self.heap.end_words());
         let border = self.heap.new_border();
         self.collector.borders.push(border);
@@ -447,7 +466,7 @@ impl Vm {
         let fence = if wants_all { fence } else { self.fence_after_survivors(fence, all) };
         let old = bytes_before(fence);
         let is_full = sys::is_memory_full();
-        let is_due = is_full || wants_all || self.is_due(is_outside);
+        let is_due = is_full || self.collector.wants_all || self.is_due(is_outside);
         let (is_test, is_test_due) = self.look_in_test(all, old);
         if is_test && !is_due && !is_test_due {
             return self.look_later();
@@ -458,7 +477,7 @@ impl Vm {
         let used = self.heap.bytes().max(old);
         let tables = if used - old >= used.saturating_sub(settled) / 2 { self.new_tables() } else { 0 };
         // A collection reads the old part, too. A helper can take a new part before the fence is there.
-        let is_good = is_full || wants_all || is_due && used + tables >= Goal::least_after(old);
+        let is_good = is_full || self.collector.wants_all || is_due && used + tables >= Goal::least_after(old);
         if is_good || is_test_due {
             let Some(seen) = self.alone(|vm| unsafe { vm.collect(first, fence, births, active) }) else { return };
             self.collector.goal.rest_helpers(all - settled, self.heap.take_paused_bytes());
@@ -549,6 +568,143 @@ impl Vm {
         (first, fence, births)
     }
 
+    /// EXPERIMENT. Marks several times and prints what would be live. False in a copy of the process.
+    #[inline(never)]
+    unsafe fn explore(&mut self, first: usize, fence: EndWords, active: &mut Active) -> bool {
+        let readers = [internal_builtin("__lineOfPosition"), internal_builtin("__columnOfPosition")];
+        let kinds: Vec<*mut u32> = (first..self.records().len()).map(|place| self.place_of_kind(place)).collect();
+        let end = self.heap.end_words();
+        let are_needed = !self.options.read_only && !native::host::is_there();
+        let mut fp;
+        eprintln!("collection {}: {:.1} MiB, {:.1} MiB of it older", self.collector.count + 1,
+            bytes_before(end) as f64 / MIB as f64, bytes_before(fence) as f64 / MIB as f64);
+        {
+            let mut texts = uses::locked(&uses::TEXTS);
+            (texts.files, texts.syms) = (&raw const *self.files, &raw mut self.syms);
+            texts.globals = self.generator.names_of_globals();
+        }
+        self.swap_failed();
+        let Vm { shapes, code, origins, heap, machine, files, drvs, error, aliases, collector, host, .. } = self;
+        let _ = &heap;
+        collector.uses.get_or_insert_with(|| Uses::new(code));
+        let mut void = std::collections::HashSet::new();
+        let mut is_first = true;
+        let who = std::env::var("EXPLORE_WHO").ok();
+        let mut groups: Vec<(String, std::collections::HashSet<Word>)> = Vec::new();
+        let mut today = 0;
+        for (name, uses_future, select) in [
+            ("+whole stack", false, false),
+            ("today", false, false),
+            ("future", true, false),
+            ("select", false, true),
+        ].into_iter().chain((who.is_some()).then_some([("group", true, false); 16]).into_iter().flatten()) {
+            let uses = collector.uses.as_ref().expect("uses");
+            let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
+            let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), false);
+            ground.select = select;
+            let mut label = String::new();
+            if name == "group" {
+                if groups.is_empty() {
+                    break;
+                }
+                let (text, words) = groups.remove(0);
+                label = format!("{} thunks  {text}", words.len());
+                ground.void = words;
+            } else if uses_future { ground.void = std::mem::take(&mut void); }
+            unsafe {
+                let crew = Crew { count: 1, near: None };
+                let mut marker = Marker::<false>::new(&ground);
+                if name == "+whole stack" {
+                    let start = machine.sp.with_addr(BASE);
+                    for i in 0..machine.sp.offset_from_unsigned(start) {
+                        let w = *start.add(i);
+                        if ground.is_new(w) && !(is_obj(w) && crate::heap::kind_at(at(w)) == Kind::Frame as u32) {
+                            marker.word(w);
+                        }
+                    }
+                }
+            match &mut *active {
+                Active::Value(value) => marker.root(*value),
+                Active::Function(regs) => {
+                    fp = word_of(regs.fp);
+                    marker.code_at(regs.pc.addr() as u32, &raw mut fp, regs.sp);
+                }
+                Active::Native { args, words, held, caller } => {
+                    if let Some(caller) = *caller {
+                        code_roots(&mut marker, &mut *caller, *args);
+                    }
+                    let count = machine.sp.offset_from_unsigned(*args);
+                    (0..count).for_each(|i| marker.root(args.add(i)));
+                    words.iter_mut().for_each(|word| marker.root(word));
+                    held.iter_mut().for_each(|held| held.places(&mut |place| marker.root(place)));
+                }
+            }
+            for (i, &kind) in kinds.iter().enumerate() {
+                if record::is_native(*kind) {
+                    continue;
+                }
+                record_roots(&mut marker, &mut *machine.first_record.add(first + i), kind);
+            }
+            let words = drvs.words(are_needed);
+            for word in files.cells().chain(words).chain(collector.handles.words()).chain(host.words()) {
+                marker.root(word);
+            }
+            for place in error.places() {
+                if let Place::Attribute(origin, _) | Place::Set(origin, _) = place {
+                    marker.origin(origin);
+                }
+                if let Place::Set(_, shape) = place {
+                    ground.note_shape(shape);
+                }
+            }
+            collector.origins.iter().for_each(|&origin| {
+                marker.origin(origin);
+            });
+            let is_single = !collector.is_mixed
+                || fence.objects <= collector.single_until.objects && fence.thunks <= collector.single_until.thunks;
+            let old = collector.crossings.pieces(&collector.borders, fence, !is_single);
+            marker.finish(&old, crew);
+            while marker.aliases(aliases) {
+                marker.finish(&[], crew);
+            }
+            }
+            let bytes = explore::census(&ground, |w| unsafe { mark::size_of_object(shapes, at(w)) });
+            let sum: usize = bytes.iter().sum();
+            if name == "group" {
+                eprintln!("  saves {:5.1} MiB  {label}", (today - sum) as f64 / MIB as f64);
+                continue;
+            }
+            if name == "today" { today = sum; }
+            explore::show(name, bytes);
+            if is_first && name == "today" {
+                is_first = false;
+                match explore::future(explore::pending(&ground)) {
+                    Some(found) => void = found,
+                    None => {
+                        self.swap_failed();
+                        return false;
+                    }
+                }
+            } else if uses_future {
+                void = std::mem::take(&mut ground.void);
+                if let Some(who) = &who {
+                    groups = explore::groups(&void, code, files, who == "unit");
+                }
+            }
+            {
+                let texts = uses::locked(&uses::TEXTS);
+                if texts.parsed != 0 {
+                    eprintln!("  texts read: {}, {} bytes, {:?}", texts.parsed, texts.bytes, texts.time);
+                }
+            }
+            if select {
+                eprintln!("  selections: {}", ground.selections.load(Ordering::Relaxed));
+            }
+        }
+        self.swap_failed();
+        true
+    }
+
     /// Returns what is live after the fence.
     unsafe fn collect(&mut self, first: usize, fence: EndWords, births: Births, active: Active) -> Weight {
         assert!(!self.collector.is_off, "a collection, but another one has words");
@@ -600,6 +756,11 @@ impl Vm {
         let frees_shapes = self.frees_shapes();
         let mut fp = 0;
         let (seen, used);
+        {
+            let mut texts = uses::locked(&uses::TEXTS);
+            (texts.files, texts.syms) = (&raw const *self.files, &raw mut self.syms);
+            texts.globals = self.generator.names_of_globals();
+        }
         self.swap_failed();
         self.host.shorten_cells(&self.heap);
         let Vm {
@@ -608,6 +769,7 @@ impl Vm {
         let uses = collector.uses.get_or_insert_with(|| Uses::new(code));
         let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
         let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), frees_shapes);
+        ground.select = explore::selects();
         let slide = unsafe {
             let mut marker = Marker::<MANY>::new(&ground);
             match &mut active {

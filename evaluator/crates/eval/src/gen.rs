@@ -102,6 +102,10 @@ impl Parser {
 }
 
 impl GenState {
+    pub(crate) fn names_of_globals(&self) -> crate::maps::HashSet<Sym> {
+        self.globals.iter().map(|global| global.0).collect()
+    }
+
     /// For the main thread.
     pub fn new() -> std::io::Result<GenState> {
         Ok(GenState::with(NameTable::of_thread(0)?, 1 << 14))

@@ -9,7 +9,22 @@ use super::*;
 
 /// Nothing is freed before the heap has so many bytes. An ordinary system needs less, and Nix starts with nearly as much. After
 /// the first collection, half of it is enough: one that leaves little also costs little.
-pub(crate) const FIRST_GOAL: usize = 512 * MIB;
+pub(crate) const FIRST_GOAL_NORMAL: usize = 512 * MIB;
+
+/// EXPERIMENT: a number of the environment, read once.
+fn number(place: &'static std::sync::OnceLock<Option<usize>>, name: &str) -> Option<usize> {
+    *place.get_or_init(|| std::env::var(name).ok()?.parse().ok())
+}
+pub(crate) fn first_goal() -> usize {
+    static FIRST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    number(&FIRST, "EXPLORE_FIRST").map_or(FIRST_GOAL_NORMAL, |n| n * MIB)
+}
+/// The next goal in percent of what is live, instead of the rule that follows Nix.
+fn growth() -> Option<usize> {
+    static GROWTH: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    number(&GROWTH, "EXPLORE_GROWTH")
+}
+
 /// The least memory that the rest of Nix needs, for a heap inside of Nix.
 const HOST: usize = 32 * MIB;
 /// The tables can grow by so much before a collection comes only for them. An ordinary system needs less.
@@ -60,7 +75,7 @@ pub(super) struct Goal {
 impl Goal {
     /// How large the heap has to be for a collection that cannot free the first `old` bytes, but reads them, too.
     pub fn least_after(old: usize) -> usize {
-        old + (old / 2).max(old.min(FIRST_GOAL / 2))
+        old + (old / 2).max(old.min(first_goal() / 2))
     }
 
     /// After a collection of a heap that got so many new bytes. A helper that has to stop in the middle of a cell loses all that it
@@ -165,13 +180,13 @@ impl Vm {
         // that is wrong, `least_after` keeps the next collection away.
         let known = self.collector.goal.known.0 as f64 * (old as f64 / settled as f64).min(1.0);
         let known = Weight(known as usize + seen.0);
-        let most = known.most_heap(self.other_bytes());
+        let most = growth().map_or_else(|| known.most_heap(self.other_bytes()), |growth| live / 100 * growth);
         self.collector.goal.known = known;
         if is_whole && (old < self.collector.goal.whole || old <= self.least_old()) {
             self.collector.goal.whole = live;
         }
         let low = self.collector.goal.low;
-        self.collector.goal.is_poor = most < live * POOR && live > FIRST_GOAL / 4;
+        self.collector.goal.is_poor = most < live * POOR && live > first_goal() / 4;
         self.set_goal(most.max(old + Goal::least_after(live - old)));
         if !is_outside {
             self.collector.goal.low = low;
@@ -228,10 +243,10 @@ impl Vm {
         let unused = self.unused_room();
         // The helpers make more until the main thread is at a safe point. That is too much only for a program with garbage.
         let least = match par::is_on() {
-            _ if self.collector.count > 0 => FIRST_GOAL / 2,
-            false if native::host::is_there() => FIRST_GOAL - HOST,
-            false => FIRST_GOAL,
-            true => FIRST_GOAL + sys::Part::BOTH_STEPS,
+            _ if self.collector.count > 0 => first_goal() / 2,
+            false if native::host::is_there() => first_goal() - HOST,
+            false => first_goal(),
+            true => first_goal() + sys::Part::BOTH_STEPS,
         };
         // A thread takes a part of the heap before it fills it.
         let least = least.max(bytes_before(self.collector.settled) + unused);

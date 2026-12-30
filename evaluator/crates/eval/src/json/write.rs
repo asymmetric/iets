@@ -266,7 +266,7 @@ impl Vm {
     /// complete. The second pass of several threads evaluates only a little. One thread goes back to an older heap instead, see
     /// `collect::Results`, if the limit is not lower than for that.
     fn share_of_options(&self) -> Share {
-        let can_go_back = !self.collector.is_off && self.options.heap_step >= crate::collect::FIRST_GOAL;
+        let can_go_back = !self.collector.is_off && self.options.heap_step >= crate::collect::first_goal();
         if par::is_on() || self.is_second_pass() || can_go_back {
             return NO_COPIES;
         }

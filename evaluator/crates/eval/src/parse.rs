@@ -467,6 +467,20 @@ pub fn parse_at(
     run(Lexer::new(t, start as usize), y, dir, true, false, out, |parser| parser.expr_before(|token| token.at == end))
 }
 
+/// EXPERIMENT. As `parse_at`, but it reads everything inside, too. Without an end, it reads one expression.
+pub fn parse_all_at(
+    t: Padded,
+    (start, end): (u32, Option<u32>),
+    y: &mut Syms,
+    dir: &[u8],
+    out: &mut Tree,
+) -> std::result::Result<(), SyntaxError> {
+    run(Lexer::new(t, start as usize), y, dir, false, false, out, |parser| match end {
+        Some(end) => parser.expr_before(|token| token.at == end),
+        None => parser.expr(),
+    })
+}
+
 /// What `parse_part` reads.
 #[derive(Clone, Copy)]
 pub enum Rule {
