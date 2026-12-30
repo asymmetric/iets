@@ -227,6 +227,7 @@ pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
     if now != start {
         return now;
     }
+    sync::point();
     place.compare_exchange(start, word, Ordering::SeqCst, Ordering::SeqCst).map_or_else(|other| other, |_| word)
 }
 
