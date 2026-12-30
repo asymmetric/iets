@@ -256,3 +256,47 @@ fn an_expression() {
         assert_eq!(eval_as_program(options, text), expected);
     });
 }
+
+/// The main thread has its value while helpers are in the middle of thunks that the rest of the value needs.
+const EARLY: &[&str] = &[
+    "let xs = map (i: work (work i)) [ 1 2 3 4 5 6 ]; in builtins.seq (builtins.tryEval (builtins.deepSeq ([ (throw \"x\") ] ++ xs) 1)).success xs",
+    "let xs = builtins.genList (i: if i == 0 then work 0 else builtins.elemAt xs (i - 1) + work i) 8;
+     in builtins.seq (builtins.tryEval (builtins.deepSeq [ xs (throw \"x\") ] 1)).success { inherit xs; }",
+    "let one = work (work (work 1)); xs = map (i: one + work i) [ 1 2 3 4 5 6 ];
+     in builtins.seq (builtins.tryEval (builtins.deepSeq [ (throw \"x\") xs one ] 1)).success [ xs one ]",
+];
+
+/// The helpers end after a value without an error, and the same evaluator goes on with one thread.
+#[test]
+fn interleave_one_thread_after_a_value() {
+    schedules(|| {
+        for (i, body) in EARLY.iter().enumerate() {
+            crate::par::sync::watch::start();
+            let text = format!("let {WORK} in {body}");
+            let options = Options { threads: many(4), ..Options::default() };
+            let expected = one_thread(&options, &text);
+            let out = {
+                let (_lock, mut vm) = vm_with(options);
+                let value = vm.eval_text(text.as_bytes(), b"/");
+                assert!(vm.forced(value).is_ok());
+                if i % 2 == 0 {
+                    par::wait_idle(&mut vm);
+                }
+                let out = if vm.go_alone() {
+                    let out = printed(&mut vm, value, true);
+                    let out = out.unwrap_or_else(|Failed| [b"error: ", vm.error.current.msg.as_bytes()].concat());
+                    Some(String::from_utf8_lossy(&out).into_owned())
+                } else {
+                    STARTS.fetch_add(1, Ordering::Relaxed);
+                    None
+                };
+                TASKS.fetch_add(vm.par.team.taken(), Ordering::Relaxed);
+                out
+            };
+            give_back();
+            if let Some(out) = out {
+                assert_eq!(out, expected, "{body}");
+            }
+        }
+    });
+}
