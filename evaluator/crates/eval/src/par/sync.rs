@@ -40,6 +40,47 @@ pub(crate) fn spin() {
     std::hint::spin_loop();
 }
 
+/// A static that several threads write. Shuttle keeps what it knows of an atomic from one schedule to the next, so a static is
+/// an atomic of the library, and each of its operations is a place for another thread.
+pub(crate) struct Shared(std::sync::atomic::AtomicUsize);
+
+impl Shared {
+    pub(crate) const fn new(value: usize) -> Shared {
+        Shared(std::sync::atomic::AtomicUsize::new(value))
+    }
+
+    pub(crate) fn load(&self, order: atomic::Ordering) -> usize {
+        point();
+        self.0.load(order)
+    }
+
+    pub(crate) fn store(&self, value: usize, order: atomic::Ordering) {
+        point();
+        self.0.store(value, order)
+    }
+
+    pub(crate) fn swap(&self, value: usize, order: atomic::Ordering) -> usize {
+        point();
+        self.0.swap(value, order)
+    }
+
+    pub(crate) fn fetch_max(&self, value: usize, order: atomic::Ordering) -> usize {
+        point();
+        self.0.fetch_max(value, order)
+    }
+
+    pub(crate) fn compare_exchange(
+        &self,
+        old: usize,
+        new: usize,
+        success: atomic::Ordering,
+        failure: atomic::Ordering,
+    ) -> Result<usize, usize> {
+        point();
+        self.0.compare_exchange(old, new, success, failure)
+    }
+}
+
 /// For a schedule that does not end: after `NIXEVAL_INTERLEAVE_SHOW` steps, where the next ones are.
 #[cfg(feature = "interleave")]
 pub(crate) mod watch {

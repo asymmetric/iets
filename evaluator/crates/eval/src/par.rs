@@ -373,9 +373,9 @@ impl<T> DerefMut for Shared<T> {
 #[repr(align(64))]
 struct Lock {
     /// The number of the thread and 1, or 0.
-    owner: AtomicU32,
+    owner: sync::atomic::AtomicU32,
     /// How often its owner has it, without the first time.
-    depth: AtomicU32,
+    depth: sync::atomic::AtomicU32,
 }
 
 /// Gives the lock back at the end of a block.
@@ -383,7 +383,7 @@ pub struct Guard(Option<*const Lock>);
 
 impl Lock {
     const fn new() -> Lock {
-        Lock { owner: AtomicU32::new(0), depth: AtomicU32::new(0) }
+        Lock { owner: sync::atomic::AtomicU32::new(0), depth: sync::atomic::AtomicU32::new(0) }
     }
 
     /// A call, so that a program with one thread has only the test of `is_on` in each place.
@@ -394,7 +394,6 @@ impl Lock {
             self.depth.store(self.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             return;
         }
-        sync::point();
         while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             wait_until(|| self.owner.load(Ordering::Relaxed) == 0);
         }
@@ -414,7 +413,6 @@ impl Lock {
     fn try_lock(&self, me: u32) -> bool {
         let is_free = || self.owner.load(Ordering::Relaxed) == 0;
         let take = || self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst);
-        sync::point();
         let is_mine = is_free() && take().is_ok();
         if is_mine {
             LOCKS.with(|locks| locks.set(locks.get() + 1));
@@ -433,7 +431,6 @@ impl Lock {
         let depth = self.depth.load(Ordering::Relaxed);
         if depth == 0 {
             self.keep_place(self, std::ptr::null());
-            sync::point();
             self.owner.store(0, Ordering::Release);
         } else {
             self.depth.store(depth - 1, Ordering::Relaxed);

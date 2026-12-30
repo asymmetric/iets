@@ -44,16 +44,30 @@ fn eval_as_program(options: Options, text: &str) -> String {
         let out = out.unwrap_or_else(|Failed| [b"error: ", vm.error.current.msg.as_bytes()].concat());
         (String::from_utf8_lossy(&out).into_owned(), vm.needs_order())
     };
+    give_back();
     if needs_order {
         STARTS.fetch_add(1, Ordering::Relaxed);
-        return eval_as(alone(&options), text, true);
+        return one_thread(&options, text);
     }
+    out
+}
+
+/// `testing::vm_with` keeps the areas for the texts of each evaluator, 8 GiB of addresses for each thread. After some
+/// thousand evaluators in one process there are no addresses left.
+fn give_back() {
+    crate::sys::give_all_back();
+}
+
+fn one_thread(options: &Options, text: &str) -> String {
+    let out = eval_as(alone(options), text, true);
+    give_back();
     out
 }
 
 /// Work that is small, so that a schedule has few steps.
 const WORK: &str =
-    "work = i: builtins.foldl' (a: b: a + b) i [ 1 2 3 ]; started = builtins.deepSeq (map work [ 1 2 3 ]) 1;";
+    "work = i: builtins.foldl' (a: b: a + b) i [ 1 2 3 ]; started = builtins.deepSeq (map work [ 1 2 3 ]) 1;
+     set = names: value: builtins.listToAttrs (map (name: { name = \"n${name}\"; value = value name; }) names);";
 
 fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|text| text.parse().ok()).unwrap_or(default)
@@ -92,7 +106,7 @@ fn same_as_one_thread(threads: u32, stress: u32, bodies: &'static [&'static str]
             }
             let text = format!("let {WORK} in {body}");
             let options = Options { threads: many(threads), collect_stress: stress, ..Options::default() };
-            let expected = eval_as(alone(&options), &text, true);
+            let expected = one_thread(&options, &text);
             assert_eq!(eval_as_program(options, &text), expected, "{body}");
         }
     });
@@ -139,14 +153,14 @@ const DEEP: &[&str] = &[
     "let f = n: if n == 0 then 0 else 1 + f (n - 1); in map f [ 300 200 100 250 ]",
 ];
 
-/// The main thread sleeps until helpers have the cells of a comparison.
+/// The main thread sleeps until helpers have the cells of a set whose names it did not see in the order of Nix.
 const QUESTIONS: &[&str] = &[
-    "builtins.seq started (map work [ 1 2 3 4 ] == map work [ 1 2 3 4 ])",
-    "builtins.seq started ([ (work 1) (work 2) (work 3) ] == [ (work 1) (work 9) (throw \"late\") ])",
-    "builtins.seq started ({ a = work 1; b = [ (work 2) (work 3) ]; } == { a = work 1; b = [ (work 2) (work 3) ]; })",
-    "builtins.seq started (builtins.elem (work 3) (map work [ 1 2 3 4 ]))",
-    "builtins.seq started (builtins.tryEval ([ (work 1) (throw \"x\") (work 3) ] == [ (work 1) (work 2) (work 3) ]))",
-    "builtins.seq started (builtins.sort (a: b: a.k < b.k) (map (i: { k = work (7 - i); }) [ 1 2 3 4 ]))",
+    "builtins.seq started (set [ \"a\" \"b\" \"c\" ] (n: work 1) == set [ \"a\" \"b\" \"c\" ] (n: work 1))",
+    "builtins.seq started (set [ \"a\" \"b\" \"c\" ] (n: work 1) == set [ \"a\" \"b\" \"c\" ] (n: if n == \"b\" then work 2 else work 1))",
+    "builtins.seq started (builtins.tryEval (builtins.deepSeq (set [ \"a\" \"b\" \"c\" ] (n: if n == \"b\" then throw \"x\" else work 1)) 1))",
+    "builtins.seq started (set [ \"a\" \"b\" \"c\" ] (n: if n == \"b\" then throw \"x\" else work 1))",
+    "builtins.seq started (set [ \"a\" \"b\" \"c\" \"d\" ] (n: [ (work 1) ]) == set [ \"a\" \"b\" \"c\" \"d\" ] (n: if n == \"c\" then throw \"late\" else if n == \"a\" then [ 0 ] else [ (work 1) ]))",
+    "let s = set [ \"a\" \"b\" \"c\" ] (n: if n == \"a\" then s.nb + work 1 else if n == \"b\" then s.nc + work 2 else work 3); in builtins.seq started (s == set [ \"a\" \"b\" \"c\" ] (n: work 1))",
 ];
 
 /// What makes garbage between the cells of the helpers.
@@ -155,6 +169,14 @@ const GARBAGE: &[&str] = &[
     "let xs = builtins.genList (i: if i == 0 then [ (work 0) ] else [ (builtins.head (builtins.elemAt xs (i - 1)) + work i) ]) 8; in xs",
     "builtins.toJSON (builtins.mapAttrs (n: v: { inherit n; l = builtins.genList (j: v + j) 10; w = work v; }) { a = 1; b = 2; c = 3; })",
     "map (i: (builtins.tryEval (if i == 2 then throw \"x\" else builtins.toString (builtins.genList (j: i + j) 10))).success) [ 1 2 3 4 ]",
+];
+
+/// Errors and circles after garbage, so that a collection comes before them.
+const GARBAGE_THEN_ERRORS: &[&str] = &[
+    "map (i: if i == 4 then throw \"late\" else builtins.length (builtins.genList (j: [ i j ]) 20) + work i) [ 1 2 3 4 5 6 ]",
+    "let s = { a = builtins.length (builtins.genList (j: [ j ]) 20) + s.b; b = work 1 + s.c; c = builtins.length (builtins.genList (j: [ j ]) 20) + s.a; }; in [ (builtins.genList (j: [ j (work j) ]) 10) s.a ]",
+    "builtins.seq started (set [ \"a\" \"b\" \"c\" ] (n: builtins.genList (j: [ j ]) 20) == set [ \"a\" \"b\" \"c\" ] (n: if n == \"b\" then throw \"x\" else builtins.genList (j: [ j ]) 20))",
+    "let l = builtins.genList (i: builtins.genList (j: work (i + j)) 6) 6; in [ l (builtins.tryEval (builtins.deepSeq [ l (throw \"x\") ] 1)).success (builtins.elemAt l 9) ]",
 ];
 
 #[test]
@@ -213,9 +235,8 @@ fn interleave_collections_with_shared_thunks() {
 }
 
 #[test]
-fn interleave_collections_with_errors_and_cycles() {
-    same_as_one_thread(3, 1, ERRORS);
-    same_as_one_thread(3, 1, CYCLES);
+fn interleave_collections_with_errors() {
+    same_as_one_thread(3, 1, GARBAGE_THEN_ERRORS);
 }
 
 #[test]
@@ -231,7 +252,7 @@ fn an_expression() {
     let stress = number("NIXEVAL_INTERLEAVE_STRESS", 0) as u32;
     schedules(move || {
         let options = Options { threads: many(threads), collect_stress: stress, ..Options::default() };
-        let expected = eval_as(alone(&options), text, true);
+        let expected = one_thread(&options, text);
         assert_eq!(eval_as_program(options, text), expected);
     });
 }

@@ -10,6 +10,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use crate::par::sync::Shared;
 use std::time::Duration;
 
 use native::files::{AFTER, Facts, FileReader};
@@ -222,11 +224,11 @@ pub fn has_address_limit() -> bool {
 
 static IN_USE: AtomicBool = AtomicBool::new(false);
 /// The offsets of the next parts of the heap, for several threads.
-static NEXT_OBJECTS: AtomicUsize = AtomicUsize::new(0);
-static NEXT_THUNKS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_OBJECTS: Shared = Shared::new(0);
+static NEXT_THUNKS: Shared = Shared::new(0);
 /// See `Part::note_old`.
-static OLD_OBJECTS: AtomicUsize = AtomicUsize::new(0);
-static OLD_THUNKS: AtomicUsize = AtomicUsize::new(0);
+static OLD_OBJECTS: Shared = Shared::new(0);
+static OLD_THUNKS: Shared = Shared::new(0);
 /// How many bytes the heap can have before the next collection, and how many threads there are.
 static HEAP_GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HEAP_THREADS: AtomicUsize = AtomicUsize::new(1);
@@ -521,7 +523,7 @@ impl Part {
         }
     }
 
-    fn next(self) -> &'static AtomicUsize {
+    fn next(self) -> &'static Shared {
         match self {
             Part::Objects => &NEXT_OBJECTS,
             Part::Thunks => &NEXT_THUNKS,
@@ -554,7 +556,6 @@ impl Part {
         let bytes = least.max(1).next_multiple_of(Part::LEAST_STEP);
         let end = start.checked_add(bytes).filter(|&end| end <= room)?;
         let part = (self.first() + start, self.first() + end);
-        crate::par::sync::point();
         let result = self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed);
         if result.is_ok() {
             // SAFETY: no other thread has this part, and it has no object yet.
@@ -563,7 +564,7 @@ impl Part {
         Some(result.map(|_| part))
     }
 
-    fn old(self) -> &'static AtomicUsize {
+    fn old(self) -> &'static Shared {
         match self {
             Part::Objects => &OLD_OBJECTS,
             Part::Thunks => &OLD_THUNKS,
