@@ -357,6 +357,7 @@ impl Vm {
             }
             let (frame, _) = self.new_frame::<true>(body.header, body.in_heap != 0, sp);
             write_pair(frame, body.header, outer);
+            crate::collect::explore::trial::clear(frame, body.header, 0);
             *frame.add(SLOTS) = if cell == HOLE { argument } else { cell };
             let names = frame.add(SLOTS + 1);
             let result = if self.is_partial_overlay(argument, body.form) {

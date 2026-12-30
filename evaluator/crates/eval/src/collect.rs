@@ -47,7 +47,7 @@ mod area;
 #[cfg(debug_assertions)]
 mod check;
 mod cut;
-mod explore;
+pub(crate) mod explore;
 mod goal;
 mod held;
 mod mark;
@@ -141,6 +141,7 @@ pub(crate) struct Collector {
     copy: Option<Copy>,
     /// How many copies there were.
     copies: u64,
+    redo: bool,
     /// The origins that native code reads after a call with a safe point of its own. See `Vm::keeping`.
     origins: Vec<OriginId>,
     /// The safe points after the last collection, and all of them, for `Options::collect_stress`.
@@ -203,6 +204,7 @@ impl Collector {
             returns: 0,
             copy: None,
             copies: 0,
+            redo: false,
             origins: Vec::new(),
             points: 0,
             all_points: 0,
@@ -441,6 +443,27 @@ impl Vm {
         if explore::IS_COPY.load(Ordering::Relaxed) {
             return self.heap.look_after(MIB * 1024, false);
         }
+        if explore::trial::owns() {
+            let is_due = explore::trial::PROBE.lock().unwrap().is_some();
+            if is_due && explore::in_copy() {
+                unsafe { self.explore(0, self.collector.floor, &mut active) };
+                std::process::exit(0);
+            }
+            *explore::trial::PROBE.lock().unwrap() = None;
+            return self.heap.look_after(MIB * 1024, false);
+        }
+        if explore::trial::redoes() {
+            if explore::is_time(bytes_before(self.heap.end_words())) {
+                for redo in [false, true] {
+                    if explore::in_copy() {
+                        self.collector.redo = redo;
+                        unsafe { self.explore(0, self.collector.floor, &mut active) };
+                        std::process::exit(0);
+                    }
+                }
+            }
+            return self.heap.look_after(4 * MIB, true);
+        }
         if explore::measures() {
             let bytes = bytes_before(self.heap.end_words());
             if std::env::var_os("EXPLORE_FENCE").is_some() {
@@ -592,16 +615,24 @@ impl Vm {
         let who = std::env::var("EXPLORE_WHO").ok();
         let mut groups: Vec<(String, std::collections::HashSet<Word>)> = Vec::new();
         let mut today = 0;
+        let is_trial = explore::trial::owns() || explore::trial::redoes();
         for (name, uses_future, select) in [
             ("+whole stack", false, false),
             ("today", false, false),
             ("future", true, false),
             ("select", false, true),
         ].into_iter().chain((who.is_some()).then_some([("group", true, false); 16]).into_iter().flatten()) {
+            if is_trial && name != "today" {
+                continue;
+            }
             let uses = collector.uses.as_ref().expect("uses");
             let areas = (Area::new(fence.objects, end.objects), Area::new(fence.thunks, end.thunks));
             let mut ground = Ground::new((shapes, code, origins), uses, areas, readers, error.numbers(), false);
             ground.select = select;
+            if collector.redo {
+                ground.redo = explore::trial::cheap(code);
+                eprintln!("  strings of cheap bodies: {}", ground.redo.len());
+            }
             let mut label = String::new();
             if name == "group" {
                 if groups.is_empty() {
@@ -668,6 +699,11 @@ impl Vm {
                 marker.finish(&[], crew);
             }
             }
+            if let Some(probe) = *explore::trial::PROBE.lock().unwrap() {
+                let has = |w| is_obj(w) && ground.objects.has(w);
+                eprintln!("PROBE {} {} {} {}", probe.bytes, probe.same as u8, has(probe.left) as u8, has(probe.right) as u8);
+                return true;
+            }
             let bytes = explore::census(&ground, |w| unsafe { mark::size_of_object(shapes, at(w)) });
             let sum: usize = bytes.iter().sum();
             if name == "group" {
@@ -676,9 +712,15 @@ impl Vm {
             }
             if name == "today" { today = sum; }
             explore::show(name, bytes);
+            if is_trial {
+                return true;
+            }
             if is_first && name == "today" {
                 is_first = false;
                 match explore::future(explore::pending(&ground)) {
+                    Some(found) if std::env::var_os("EXPLORE_RUNS").is_some() => {
+                        void = explore::pending(&ground).into_iter().filter(|w| !found.contains(w)).collect();
+                    }
                     Some(found) => void = found,
                     None => {
                         self.swap_failed();

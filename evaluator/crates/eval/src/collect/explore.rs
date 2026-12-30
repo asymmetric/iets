@@ -88,13 +88,15 @@ pub(super) unsafe fn selected(shapes: &Shapes, code: &Code, b: BodyId, frame: Wo
             }
             *at(frame).add(SLOTS + slot as usize)
         };
+        // A slot that has no cell yet, see `trial::clear`.
+        let some = |cell: Word| (cell != 0).then_some(cell);
         let mut pc = code.body(b).pc;
         let word = code.word(pc);
         let a = word >> 8;
         let mut cell = match word & 0xFF {
-            op::LOC => slot(frame, a, 0),
-            op::LOCD | op::LSEL => slot(frame, a & 0xFFFF, a >> 16),
-            op::WIDE => slot(frame, code.word(pc + 4), code.word(pc + 8)),
+            op::LOC => some(slot(frame, a, 0))?,
+            op::LOCD | op::LSEL => some(slot(frame, a & 0xFFFF, a >> 16))?,
+            op::WIDE => some(slot(frame, code.word(pc + 4), code.word(pc + 8)))?,
             op::WVAR => {
                 let name = code.word(pc + 4);
                 let mut found = None;
@@ -104,7 +106,7 @@ pub(super) unsafe fn selected(shapes: &Shapes, code: &Code, b: BodyId, frame: Wo
                         crate::code::desc::Desc::WideLocal(i) => slot(frame, code.descs.get(i), code.descs.get(i + 1)),
                         _ => return None,
                     };
-                    let set = value_of(shapes, code, set, depth)?;
+                    let set = value_of(shapes, code, some(set)?, depth)?;
                     found = cell_of(shapes, set, name).ok()?;
                     if found.is_some() {
                         break;
@@ -270,4 +272,147 @@ pub(super) fn groups(
     all.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
     all.truncate(16);
     all
+}
+
+/// EXPERIMENTS for `//`, cheap results and early selections. They need one thread.
+pub(crate) mod trial {
+    use super::*;
+    use std::sync::Mutex;
+
+    static MODE: OnceLock<[bool; 3]> = OnceLock::new();
+    pub static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
+    pub static MADE: Mutex<Vec<(Word, u32, Word)>> = Mutex::new(Vec::new());
+    /// Updates, their bytes, those with the shape of the left side and their bytes, bytes since the last probe, then: tried and
+    /// resolved thunks, and frames that stayed on the stack until then.
+    static SUMS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+    #[derive(Clone, Copy)]
+    pub struct Probe {
+        pub left: Word,
+        pub right: Word,
+        pub bytes: usize,
+        pub same: bool,
+    }
+
+    extern "C" fn end() {
+        if !IS_COPY.load(Ordering::Relaxed) {
+            eprintln!("SUMS {:?}", SUMS.each_ref().map(|n| n.load(Ordering::Relaxed)));
+        }
+    }
+
+    #[inline(always)]
+    fn mode() -> &'static [bool; 3] {
+        MODE.get_or_init(|| {
+            unsafe extern "C" {
+                fn atexit(f: extern "C" fn()) -> i32;
+            }
+            let is = |name| std::env::var_os(name).is_some();
+            let modes = [is("EXPLORE_OWN"), is("EXPLORE_REDO"), is("EXPLORE_EARLY")];
+            if modes[0] || is("EXPLORE_SUMS") {
+                unsafe { atexit(end) };
+            }
+            modes
+        })
+    }
+
+    pub fn owns() -> bool {
+        mode()[0]
+    }
+
+    pub fn redoes() -> bool {
+        mode()[1]
+    }
+
+    #[inline(always)]
+    pub fn is_early() -> bool {
+        mode()[2]
+    }
+
+    /// Clears the slots of a new frame, so that `early` sees which ones have no cell yet.
+    #[inline(always)]
+    pub unsafe fn clear(frame: *mut u32, header: u32, first: usize) {
+        if is_early() {
+            for i in first..(header >> 8) as usize {
+                unsafe { *frame.add(SLOTS + i) = 0 };
+            }
+        }
+    }
+
+    fn add(i: usize, n: usize) {
+        SUMS[i].fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub unsafe fn early(shapes: &Shapes, code: &Code, body: BodyId, frame: Word) -> Option<Word> {
+        let found = unsafe { selected(shapes, code, body, frame, 0) };
+        add(5, 1);
+        add(6, found.is_some() as usize);
+        found.map(|cell| {
+            if !is_thunk(cell) {
+                return cell;
+            }
+            let (head, value) = unsafe { read_pair(at(cell)) };
+            if head == state::DONE { value } else { cell }
+        })
+    }
+
+    pub fn made(thunk: Word, state: u32, frame: Word) {
+        MADE.lock().unwrap().push((thunk, state, frame));
+    }
+
+    /// True if this one should be looked at.
+    pub fn updated(shapes: &Shapes, left: Word, right: Word, result: Word) -> bool {
+        static STEP: OnceLock<usize> = OnceLock::new();
+        let step = *STEP.get_or_init(|| std::env::var("EXPLORE_OWN").ok().and_then(|n| n.parse().ok()).unwrap_or(1 << 20));
+        if result == left || result == right || !is_obj(result) || !is_obj(left) {
+            return false;
+        }
+        let bytes = unsafe { mark::size_of_object(shapes, at(result)) }.div_ceil(2) * 8;
+        let is_set = |w| unsafe { kind_at(at(w)) } == Kind::Set as u32;
+        let same = is_set(left) && is_set(result) && unsafe { *at(left).add(1) == *at(result).add(1) };
+        add(0, 1);
+        add(1, bytes);
+        if same {
+            add(2, 1);
+            add(3, bytes);
+        }
+        add(4, bytes);
+        if SUMS[4].load(Ordering::Relaxed) < step {
+            return false;
+        }
+        SUMS[4].store(0, Ordering::Relaxed);
+        *PROBE.lock().unwrap() = Some(Probe { left, right, bytes, same });
+        true
+    }
+
+    /// Whether a body has no calls, no branches and no new cells, so that doing it again costs little.
+    fn is_cheap(code: &Code, body: BodyId) -> bool {
+        const CHEAP: [u32; 14] = [op::K, op::LOC, op::LOCD, op::WIDE, op::LSEL, op::SEL, op::PUSH, op::PUSHK, op::PUSHS, op::CATS,
+            op::CATP, op::ADD, op::WVAR, op::ALIAS];
+        let mut pc = code.body(body).pc;
+        loop {
+            let word = code.word(pc);
+            if word & 0xFF == op::RET {
+                return true;
+            }
+            if !CHEAP.contains(&(word & 0xFF)) {
+                return false;
+            }
+            pc += 4 * crate::code::length_of(word);
+        }
+    }
+
+    /// The strings that a cheap body made, by their thunks.
+    pub fn cheap(code: &Code) -> std::collections::HashMap<Word, (u32, Word)> {
+        let mut known = std::collections::HashMap::new();
+        let mut found = std::collections::HashMap::new();
+        for &(thunk, state, frame) in MADE.lock().unwrap().iter() {
+            let (head, value) = unsafe { read_pair(at(thunk)) };
+            let is_string = head == state::DONE && is_obj(value) && !is_thunk(value)
+                && unsafe { kind_at(at(value)) } == Kind::Str as u32;
+            if is_string && *known.entry(state >> 2).or_insert_with(|| is_cheap(code, state >> 2)) {
+                found.insert(thunk, (state, frame));
+            }
+        }
+        found
+    }
 }

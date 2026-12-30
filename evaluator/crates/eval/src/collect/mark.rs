@@ -69,6 +69,8 @@ pub(super) struct Ground<'v> {
     pub select: bool,
     pub void: HashSet<Word>,
     pub selections: AtomicUsize,
+    /// Done thunks that count as if they had to run again.
+    pub redo: std::collections::HashMap<Word, (u32, Word)>,
 }
 
 // SAFETY: the evaluator does not run, so nobody changes a table. `Uses`, the areas and `cuts` are for several threads.
@@ -177,6 +179,7 @@ impl<'v> Ground<'v> {
             select: false,
             void: HashSet::new(),
             selections: AtomicUsize::new(0),
+            redo: Default::default(),
         }
     }
 
@@ -510,7 +513,7 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
                 // This place was in the list twice, and it got a cell of the old part.
                 continue;
             }
-            if state == state::DONE {
+            if state == state::DONE && !(is_thunk(w) && self.ground.redo.contains_key(&w)) {
                 unsafe { if MANY { par::publish(place.0, second) } else { *place.0 = second } };
                 self.word(second);
             } else if self.ground.select && !self.ground.thunks.has(w) && self.selection(place, state, second) {
@@ -574,6 +577,10 @@ impl<'v, const MANY: bool> Marker<'v, MANY> {
     unsafe fn thunk(&mut self, w: Word, state: u32, second: Word) {
         let ground = self.ground;
         self.weight += VALUE;
+        if let Some(&(state, frame)) = ground.redo.get(&w) {
+            ground.thunks.cover::<MANY>(w, 1);
+            return self.closure(state >> 2, frame);
+        }
         if !ground.void.is_empty() && ground.void.contains(&w) {
             let units = if state & 3 == state::APPLY { units_of_application(par::argument_count(state) as usize) } else { 1 };
             return ground.thunks.cover::<MANY>(w, units);
