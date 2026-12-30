@@ -20,9 +20,13 @@ doc = false
 sanitize = ["native/sanitize"]
 # Counts operations and objects. `nixeval --stats` prints them.
 stats = []
+# Shuttle chooses which thread runs at each shared operation: `cargo test -p nixeval --features interleave --lib interleave`.
+# The other tests do not run with it.
+interleave = ["dep:shuttle", "native/interleave"]
 
 [dependencies]
 native = { path = "../native" }
+shuttle = { version = "0.9.12", optional = true }
 
 [lints]
 workspace = true

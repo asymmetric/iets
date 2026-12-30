@@ -84,6 +84,8 @@ pub mod sym;
 pub mod sys;
 pub mod table;
 pub mod team;
+#[cfg(all(test, feature = "interleave"))]
+mod interleave;
 #[cfg(test)]
 mod testing;
 pub mod toml;

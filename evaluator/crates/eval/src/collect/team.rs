@@ -1,13 +1,13 @@
 //! Several threads that do one step of a collection together. The evaluator does not run, and its helpers sleep.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::thread::Builder;
+use std::sync::PoisonError;
 
 use native::near::Processors;
 
 use super::MIB;
 use crate::par;
+use crate::par::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use crate::par::sync::{Mutex, thread};
 use crate::vm::Vm;
 
 /// How many threads a collection may use, and where they run.
@@ -20,17 +20,20 @@ pub(super) struct Crew {
 impl Crew {
     /// Calls `work` on this thread and on up to `count - 1` others. If the system gives fewer threads, the others do more.
     pub fn together(&self, work: impl Fn() + Sync) {
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for _ in 1..self.count {
-                let started = Builder::new().spawn_scoped(scope, || {
+                let body = || {
                     if let Some(near) = &self.near {
                         near.stay();
                     }
                     work();
-                });
-                if started.is_err() {
+                };
+                #[cfg(not(feature = "interleave"))]
+                if thread::Builder::new().spawn_scoped(scope, body).is_err() {
                     break;
                 }
+                #[cfg(feature = "interleave")]
+                scope.spawn(body);
             }
             work();
         });

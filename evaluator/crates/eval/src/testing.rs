@@ -82,7 +82,7 @@ pub fn eval_and_count(options: Options, expression: &str, strict: bool) -> (Stri
     (String::from_utf8_lossy(&out).into_owned(), vm.needs_order())
 }
 
-fn printed(vm: &mut Vm, cell: Word, strict: bool) -> Result<Vec<u8>, Failed> {
+pub(crate) fn printed(vm: &mut Vm, cell: Word, strict: bool) -> Result<Vec<u8>, Failed> {
     let mut out = Vec::new();
     let value = vm.forced(cell)?;
     if strict {

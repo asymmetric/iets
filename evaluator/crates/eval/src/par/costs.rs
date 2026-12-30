@@ -30,6 +30,10 @@ pub fn forget() {
 }
 
 pub fn cost_of(code: u32) -> u32 {
+    // The times of a test with Shuttle say nothing, and a schedule has to give the same tasks each time.
+    if cfg!(feature = "interleave") {
+        return HIGH;
+    }
     match place(code).load(Ordering::Relaxed) {
         0 => HIGH,
         cost => cost as u32,

@@ -1,5 +1,8 @@
 //! Threads that sleep until another thread gives them a signal.
 
+#[cfg(feature = "interleave")]
+use shuttle::sync::{Condvar, Mutex};
+#[cfg(not(feature = "interleave"))]
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -22,11 +25,23 @@ impl Parker {
     }
 
     /// As `sleep`, but at most for so long. True after a call of `wake`.
+    #[cfg(not(feature = "interleave"))]
     pub fn sleep_for(&self, limit: Duration) -> bool {
         let has_signal = self.has_signal.lock().expect("no panic");
         let (mut has_signal, _) =
             self.changed.wait_timeout_while(has_signal, limit, |has_signal| !*has_signal).expect("no panic");
         std::mem::replace(&mut has_signal, false)
+    }
+
+    /// Shuttle has no time. A sleep with a limit ends at once: with the signal if it is there, and else as if the time were over
+    /// after the others had their turn.
+    #[cfg(feature = "interleave")]
+    pub fn sleep_for(&self, _limit: Duration) -> bool {
+        let had_signal = std::mem::replace(&mut *self.has_signal.lock().expect("no panic"), false);
+        if !had_signal {
+            shuttle::thread::yield_now();
+        }
+        had_signal
     }
 
     /// Forgets a signal that nobody waited for.

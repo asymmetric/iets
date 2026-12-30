@@ -6,14 +6,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use native::host::Seat;
 use native::park::Parker;
 
-use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of};
+use super::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use super::sync::thread::JoinHandle;
+use super::{MAX_THREADS, Shared, WAITED, is_busy, owner_of, sync};
 use crate::ahead::pace;
 use crate::heap::{Area, at, state};
 use crate::sys::Part;
@@ -1023,7 +1023,7 @@ impl Team {
             if !is_busy(state_of(thunk)) {
                 return Waited::Changed;
             }
-            std::hint::spin_loop();
+            sync::spin();
         }
         let me = self.me;
         let needs_no_sleep = self.arrange(|turns, signs| {
@@ -1167,9 +1167,9 @@ impl Team {
             self.wake_all();
             tries += 1;
             if tries < 100 {
-                std::thread::yield_now();
+                sync::thread::yield_now();
             } else {
-                std::thread::sleep(Duration::from_micros(50));
+                sync::thread::sleep(Duration::from_micros(50));
                 native::host::while_waiting();
                 if tries % 32 == 0 && start.elapsed() > patience {
                     self.take_from_those_away(u64::MAX);
@@ -1287,8 +1287,9 @@ fn state_of(thunk: Word) -> u32 {
 /// Makes sure that the owner of a thunk calls `wake_waiters` at its end. False if it is not busy now.
 fn ask_owner(thunk: Word) -> bool {
     // SAFETY: the address of a thunk.
-    let place = unsafe { &*(at(thunk) as *const AtomicU32) };
+    let place = unsafe { &*(at(thunk) as *const std::sync::atomic::AtomicU32) };
     loop {
+        sync::point();
         let state = place.load(Ordering::SeqCst);
         if !is_busy(state) {
             return false;
@@ -1304,7 +1305,8 @@ fn ask_owner(thunk: Word) -> bool {
 /// The contrary of `ask_owner`, if nobody waits for the thunk any more.
 fn forget_question(thunk: Word) {
     // SAFETY: the address of a thunk.
-    let place = unsafe { &*(at(thunk) as *const AtomicU32) };
+    let place = unsafe { &*(at(thunk) as *const std::sync::atomic::AtomicU32) };
+    sync::point();
     let without = |state: u32| is_busy(state).then_some(state & !WAITED);
     let _ = place.try_update(Ordering::SeqCst, Ordering::SeqCst, without);
 }

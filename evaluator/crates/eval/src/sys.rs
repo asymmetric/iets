@@ -554,6 +554,7 @@ impl Part {
         let bytes = least.max(1).next_multiple_of(Part::LEAST_STEP);
         let end = start.checked_add(bytes).filter(|&end| end <= room)?;
         let part = (self.first() + start, self.first() + end);
+        crate::par::sync::point();
         let result = self.next().compare_exchange(start, end, Ordering::Relaxed, Ordering::Relaxed);
         if result.is_ok() {
             // SAFETY: no other thread has this part, and it has no object yet.

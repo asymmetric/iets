@@ -36,7 +36,9 @@ impl Vm {
         crate::ahead::start_pause(self.heap.rest());
         self.heap.join(areas);
         let needs_locks = par::need_locks(false);
+        par::sync::collecting(true);
         let result = work(self);
+        par::sync::collecting(false);
         par::need_locks(needs_locks);
         self.heap.share();
         crate::ahead::end_pause();

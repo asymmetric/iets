@@ -12,6 +12,9 @@ use crate::pos::Pos;
 
 const ESCAPE: u8 = 0x1b;
 
+#[cfg(feature = "interleave")]
+use shuttle::thread_local;
+
 thread_local! {
     static IS_MUTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -30,14 +33,14 @@ pub(crate) enum Message<'m> {
 /// Drops the lines of `run` in this thread. This is for something that Nix does not evaluate at this time, or that the program
 /// evaluates a second time.
 pub fn quietly<T>(run: impl FnOnce() -> T) -> T {
-    let was_muted = IS_MUTED.replace(true);
+    let was_muted = IS_MUTED.with(|muted| muted.replace(true));
     let result = run();
-    IS_MUTED.set(was_muted);
+    IS_MUTED.with(|muted| muted.set(was_muted));
     result
 }
 
 pub(crate) fn is_muted() -> bool {
-    IS_MUTED.get()
+    IS_MUTED.with(Cell::get)
 }
 
 /// `Verbosity` in N/../libutil/include/nix/util/logging.hh.

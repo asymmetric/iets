@@ -57,6 +57,9 @@ static CELLS: Mutex<Vec<(Word, usize)>> = Mutex::new(Vec::new());
 /// A table with a fixed size is half full. The other half is for the main thread.
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "interleave")]
+use shuttle::thread_local;
+
 thread_local! {
     /// The team, if this is a helper.
     static HELPER: Cell<Option<*mut Team>> = const { Cell::new(None) };
@@ -153,7 +156,7 @@ pub(crate) fn note_short() {
 /// The last way out for something that has no room. A helper that cannot return sleeps until the end of the program: see
 /// `Team::leave`. Each such place is a fault, because the helper should have asked before.
 pub(crate) fn leave_if_helper() {
-    if let Some(team) = HELPER.get() {
+    if let Some(team) = HELPER.with(Cell::get) {
         par::leave_locks();
         // SAFETY: the team lives as long as this thread, which does nothing else with it now.
         unsafe { (*team).leave() }
@@ -162,14 +165,14 @@ pub(crate) fn leave_if_helper() {
 
 /// For code that has no `Vm`.
 pub(crate) fn is_helper() -> bool {
-    HELPER.get().is_some()
+    HELPER.with(Cell::get).is_some()
 }
 
 /// Whether this helper has to end what it does. After a yes, no thunk gets a value from it, so an operation can leave its result
 /// empty. But it may not put a wrong entry into a table: then it returns an error.
 #[inline]
 pub fn must_end() -> bool {
-    HELPER.get().is_some_and(|team| {
+    HELPER.with(Cell::get).is_some_and(|team| {
         // SAFETY: the team lives as long as this thread.
         let ends = unsafe { (*team).must_stop() };
         if ends {
@@ -186,9 +189,9 @@ pub(crate) fn part_of_message(part: &[u8]) -> &[u8] {
 
 /// Runs something for another thread, which needs all of it.
 pub(crate) fn for_others<T>(work: impl FnOnce() -> T) -> T {
-    let team = HELPER.take();
+    let team = HELPER.with(Cell::take);
     let result = work();
-    HELPER.set(team);
+    HELPER.with(|helper| helper.set(team));
     result
 }
 
@@ -196,7 +199,7 @@ pub(crate) fn for_others<T>(work: impl FnOnce() -> T) -> T {
 /// until the end of the cell.
 #[cold]
 pub fn give_up() {
-    if let Some(team) = HELPER.get() {
+    if let Some(team) = HELPER.with(Cell::get) {
         // SAFETY: the team lives as long as this thread.
         unsafe { (*team).give_up() }
     }
@@ -246,6 +249,9 @@ pub mod pace {
     static IS_MEASURED: AtomicBool = AtomicBool::new(false);
     static LONGEST: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(feature = "interleave")]
+    use shuttle::thread_local;
+
     thread_local! {
         static LAST: Cell<Option<Duration>> = const { Cell::new(None) };
     }
@@ -267,7 +273,7 @@ pub mod pace {
     pub(crate) fn note(is_working: bool) {
         if is_measured() {
             let now = native::program::thread_time();
-            if let Some(last) = LAST.replace(is_working.then_some(now)) {
+            if let Some(last) = LAST.with(|last| last.replace(is_working.then_some(now))) {
                 LONGEST.fetch_max((now - last).as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -284,7 +290,7 @@ pub mod pace {
 impl Vm {
     /// This is the evaluator of a helper, which stays at its place.
     pub(crate) fn start_as_helper(&mut self) {
-        HELPER.set(Some(&mut self.par.team));
+        HELPER.with(|helper| helper.set(Some(&mut self.par.team)));
         if pace::is_measured() {
             self.par.team.measure_pace();
         }

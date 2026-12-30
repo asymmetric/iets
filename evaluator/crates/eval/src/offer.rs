@@ -1,7 +1,6 @@
 //! Work for the helper threads: cells that the main thread is about to force.
 
 use std::sync::Arc;
-use std::thread::Builder;
 use std::time::Instant;
 
 use native::host::Seat;
@@ -12,6 +11,7 @@ use crate::collect::Held;
 use crate::error::{Class, Failed};
 use crate::heap::{at, read_shared, state};
 use crate::par::costs::{self, cost_of};
+use crate::par::sync::thread::Builder;
 use crate::par::{self, Helper, How, Task, Work};
 use crate::run::{Args, NATIVE_STACK};
 use crate::sym;
@@ -314,8 +314,11 @@ impl Vm {
         let (own_seat, vm) = (seat.clone(), Moved(vm));
         let body = move || {
             let Moved(mut vm) = { vm };
-            own_seat.sit(par::holds_no_lock);
-            native::fault::use_signal_stack();
+            // Shuttle runs all helpers on one thread of the system, which can have one seat and one stack for signals.
+            if cfg!(not(feature = "interleave")) {
+                own_seat.sit(par::holds_no_lock);
+                native::fault::use_signal_stack();
+            }
             vm.watch_limit();
             vm.start_as_helper();
             if let Some(near) = near {
@@ -324,7 +327,7 @@ impl Vm {
             vm.help();
             native::host::unwatch(vm.par.me);
         };
-        let Ok(thread) = Builder::new().stack_size(room_for(NATIVE_STACK)).spawn(body) else { return false };
+        let Ok(thread) = Builder::new().stack_size(helper_stack()).spawn(body) else { return false };
         self.par.team.add_helper(number, Helper { thread, seat, vm: address });
         true
     }
@@ -366,7 +369,7 @@ impl Vm {
                         return Some(part);
                     }
                 }
-                None => std::hint::spin_loop(),
+                None => par::sync::spin(),
             }
         }
         None
@@ -533,6 +536,10 @@ impl Vm {
         }
         Ok(())
     }
+}
+
+fn helper_stack() -> usize {
+    if cfg!(feature = "interleave") { 64 << 20 } else { room_for(NATIVE_STACK) }
 }
 
 /// The evaluator of a new thread. Its pointers go to its own stacks and to the heap, which all threads share.

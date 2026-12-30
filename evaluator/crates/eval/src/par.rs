@@ -19,8 +19,12 @@ use crate::heap::state;
 use crate::vm::Vm;
 use crate::word::*;
 
+#[cfg(feature = "interleave")]
+use shuttle::thread_local;
+
 pub mod costs;
 mod schedule;
+pub(crate) mod sync;
 pub use schedule::*;
 
 /// The main thread, those that run, and those that wait for a thunk of another one.
@@ -126,6 +130,7 @@ pub(crate) fn need_locks(are_needed: bool) -> bool {
 /// `p` is the address of an aligned word of the heap or of a table.
 #[inline(always)]
 pub unsafe fn read(p: *const u32) -> u32 {
+    sync::point();
     unsafe { (*(p as *const AtomicU32)).load(Ordering::Acquire) }
 }
 
@@ -135,6 +140,7 @@ pub unsafe fn read(p: *const u32) -> u32 {
 /// As for `read`, with an address that is a multiple of 8.
 #[inline(always)]
 pub unsafe fn read_both(p: *const u32) -> u64 {
+    sync::point();
     unsafe { (*(p as *const AtomicU64)).load(Ordering::Acquire) }
 }
 
@@ -144,6 +150,7 @@ pub unsafe fn read_both(p: *const u32) -> u64 {
 /// As for `read`.
 #[inline(always)]
 pub unsafe fn publish(p: *mut u32, word: u32) {
+    sync::point();
     unsafe { (*(p as *const AtomicU32)).store(word, Ordering::Release) }
 }
 
@@ -153,6 +160,7 @@ pub unsafe fn publish(p: *mut u32, word: u32) {
 /// As for `read_both`.
 #[inline(always)]
 pub unsafe fn read_address<T>(p: *const *mut T) -> *mut T {
+    sync::point();
     unsafe { (*(p as *const AtomicPtr<T>)).load(Ordering::Acquire) }
 }
 
@@ -160,6 +168,7 @@ pub unsafe fn read_address<T>(p: *const *mut T) -> *mut T {
 /// As for `read_both`.
 #[inline(always)]
 pub unsafe fn publish_address<T>(p: *mut *mut T, address: *mut T) {
+    sync::point();
     unsafe { (*(p as *const AtomicPtr<T>)).store(address, Ordering::Release) }
 }
 
@@ -167,6 +176,7 @@ pub unsafe fn publish_address<T>(p: *mut *mut T, address: *mut T) {
 /// As for `read_both`.
 #[inline(always)]
 pub unsafe fn publish_both(p: *mut u32, words: u64) {
+    sync::point();
     unsafe { (*(p as *const AtomicU64)).store(words, Ordering::Release) }
 }
 
@@ -176,6 +186,7 @@ pub unsafe fn publish_both(p: *mut u32, words: u64) {
 /// As for `read_both`.
 #[inline(always)]
 pub unsafe fn swap_both(p: *mut u32, words: u64) -> u64 {
+    sync::point();
     unsafe { (*(p as *const AtomicU64)).swap(words, Ordering::SeqCst) }
 }
 
@@ -185,6 +196,7 @@ pub unsafe fn swap_both(p: *mut u32, words: u64) -> u64 {
 /// As for `read_both`.
 #[inline(always)]
 pub unsafe fn change_both(p: *mut u32, old: u64, new: u64) -> bool {
+    sync::point();
     unsafe { (*(p as *const AtomicU64)).compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).is_ok() }
 }
 
@@ -207,6 +219,7 @@ pub unsafe fn replace(p: *mut u32, start: Word, word: Word) -> Word {
         unsafe { *p = word };
         return word;
     }
+    sync::point();
     let place = unsafe { &*(p as *const AtomicU32) };
     // An exchange that fails is no write, but ThreadSanitizer takes it for one. If two threads fill a slot at the same time, it
     // can still report a race with a plain read after that.
@@ -237,12 +250,12 @@ thread_local! {
 
 /// Whether this thread has no lock now. Nobody waits for a thunk with one.
 pub fn holds_no_lock() -> bool {
-    LOCKS.get() == 0
+    LOCKS.with(Cell::get) == 0
 }
 
 /// For a helper that never goes on: the others get all its locks. A table that is full ends before it changes something.
 pub(crate) fn leave_locks() {
-    for lock in HELD.get() {
+    for lock in HELD.with(Cell::get) {
         // SAFETY: the tables live longer than the helpers.
         if let Some(lock) = unsafe { lock.as_ref() } {
             lock.depth.store(0, Ordering::Relaxed);
@@ -258,9 +271,9 @@ pub(crate) fn wait_until(is_done: impl Fn() -> bool) {
         tries = tries.wrapping_add(1);
         if tries.is_multiple_of(128) {
             native::host::while_waiting();
-            std::thread::yield_now();
+            sync::thread::yield_now();
         } else {
-            std::hint::spin_loop();
+            sync::spin();
         }
     }
 }
@@ -376,11 +389,12 @@ impl Lock {
     /// A call, so that a program with one thread has only the test of `is_on` in each place.
     #[inline(never)]
     fn lock(&self, me: u32) {
-        LOCKS.set(LOCKS.get() + 1);
+        LOCKS.with(|locks| locks.set(locks.get() + 1));
         if self.is_of(me) {
             self.depth.store(self.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             return;
         }
+        sync::point();
         while self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             wait_until(|| self.owner.load(Ordering::Relaxed) == 0);
         }
@@ -400,9 +414,10 @@ impl Lock {
     fn try_lock(&self, me: u32) -> bool {
         let is_free = || self.owner.load(Ordering::Relaxed) == 0;
         let take = || self.owner.compare_exchange(0, me + 1, Ordering::SeqCst, Ordering::SeqCst);
+        sync::point();
         let is_mine = is_free() && take().is_ok();
         if is_mine {
-            LOCKS.set(LOCKS.get() + 1);
+            LOCKS.with(|locks| locks.set(locks.get() + 1));
             self.keep_place(std::ptr::null(), self);
         }
         is_mine
@@ -414,10 +429,11 @@ impl Lock {
 
     #[inline(never)]
     fn unlock(&self) {
-        LOCKS.set(LOCKS.get() - 1);
+        LOCKS.with(|locks| locks.set(locks.get() - 1));
         let depth = self.depth.load(Ordering::Relaxed);
         if depth == 0 {
             self.keep_place(self, std::ptr::null());
+            sync::point();
             self.owner.store(0, Ordering::Release);
         } else {
             self.depth.store(depth - 1, Ordering::Relaxed);

@@ -8,9 +8,12 @@ publish.workspace = true
 [features]
 # For ThreadSanitizer. `nixeval/sanitize` sets it.
 sanitize = []
+# Shuttle chooses which thread runs at each shared operation. For tests only.
+interleave = ["dep:shuttle"]
 
 [dependencies]
 libc = "0.2"
+shuttle = { version = "0.9.12", optional = true }
 
 [lints]
 workspace = true
